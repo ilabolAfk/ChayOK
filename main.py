@@ -180,6 +180,48 @@ COLORS = {
     "button_hover": (0, 150, 240),
 }
 
+ACCENT_DEFAULT = "#00B4FF"
+ACCENT_PALETTE = (
+    ("Голубой", "#00B4FF", (0, 180, 255)),
+    ("Фиолетовый", "#A78BFA", (167, 139, 250)),
+    ("Зелёный", "#34D399", (52, 211, 153)),
+    ("Оранжевый", "#F59E0B", (245, 158, 11)),
+    ("Розовый", "#FB7185", (251, 113, 133)),
+)
+
+
+def _hex_rgb(value, fallback=(0, 180, 255)):
+    try:
+        value = str(value).lstrip("#")
+        return tuple(int(value[i:i + 2], 16) for i in (0, 2, 4))
+    except Exception:
+        return fallback
+
+
+def _shade(rgb, factor):
+    return tuple(max(0, min(255, int(round(channel * factor)))) for channel in rgb)
+
+
+def _apply_button_colors(rgb):
+    COLORS["button"] = _shade(rgb, 0.8)
+    COLORS["button_hover"] = _shade(rgb, 0.9)
+
+
+ACCENT_CURRENT = str(config.get("ui", "accent", default=ACCENT_DEFAULT))
+COLORS["primary"] = _hex_rgb(ACCENT_CURRENT)
+COLORS["border"] = COLORS["primary"]
+_apply_button_colors(COLORS["primary"])
+
+
+def apply_accent(value):
+    """Меняет акцентный цвет интерфейса и запоминает выбор."""
+    global ACCENT_CURRENT
+    ACCENT_CURRENT = str(value)
+    rgb = _hex_rgb(ACCENT_CURRENT)
+    COLORS["primary"] = rgb
+    COLORS["border"] = rgb
+    _apply_button_colors(rgb)
+
 # ========================================
 # ЭКРАН
 # ========================================
@@ -266,6 +308,71 @@ def draw_rounded_rect(surface, color, rect, radius=6, border_width=0, border_col
         pygame.draw.circle(surface, color, (cx, cy), radius)
     if border_width > 0 and border_color:
         pygame.draw.rect(surface, border_color, (x, y, w, h), border_width, border_radius=radius)
+
+
+def draw_gear(surface, center, radius, color):
+    """Шестерёнка без текста — кнопка настроек."""
+    cx, cy = center
+    inner = max(4, radius - 4)
+    for index in range(8):
+        angle = index * math.pi / 4
+        x1 = cx + math.cos(angle) * (inner + 1)
+        y1 = cy + math.sin(angle) * (inner + 1)
+        x2 = cx + math.cos(angle) * (radius + 3)
+        y2 = cy + math.sin(angle) * (radius + 3)
+        pygame.draw.line(surface, color, (x1, y1), (x2, y2), 4)
+    pygame.draw.circle(surface, color, (cx, cy), inner, 3)
+    pygame.draw.circle(surface, color, (cx, cy), 3)
+
+
+SETTINGS_ICON_PATH = os.path.join(PROJECT_DIR, "settings-icon.png")
+SETTINGS_ICON_SIZE = 32
+_settings_icon = None
+_settings_icon_failed = False
+
+
+def get_settings_icon():
+    global _settings_icon, _settings_icon_failed
+    if _settings_icon is not None:
+        return _settings_icon
+    if _settings_icon_failed:
+        return None
+    try:
+        icon = pygame.image.load(SETTINGS_ICON_PATH).convert_alpha()
+        _settings_icon = pygame.transform.smoothscale(icon, (SETTINGS_ICON_SIZE, SETTINGS_ICON_SIZE))
+    except Exception as exc:
+        print(f"[ui] иконка настроек недоступна: {exc}", file=sys.stderr)
+        _settings_icon_failed = True
+        return None
+    return _settings_icon
+
+
+BUTTON_ICON_FILES = {
+    "привет": "button-hello.png",
+    "погода": "button-weather.png",
+    "прогноз на неделю": "button-forecast.png",
+    "__radio__": "button-radio.png",
+    "__alarm_editor__": "button-alarm.png",
+    "__shutdown__": "button-power.png",
+}
+BUTTON_ICON_SIZE = 34
+_button_icons = {}
+
+
+def get_button_icon(command):
+    filename = BUTTON_ICON_FILES.get(command)
+    if not filename:
+        return None
+    if command in _button_icons:
+        return _button_icons[command]
+    try:
+        icon = pygame.image.load(os.path.join(PROJECT_DIR, filename)).convert_alpha()
+        icon = pygame.transform.smoothscale(icon, (BUTTON_ICON_SIZE, BUTTON_ICON_SIZE))
+    except Exception as exc:
+        print(f"[ui] иконка {filename} недоступна: {exc}", file=sys.stderr)
+        icon = None
+    _button_icons[command] = icon
+    return icon
 
 
 def draw_glow_line(surface, color, start, end, width=2):
@@ -810,13 +917,30 @@ def get_spk_device():
 
 
 _play_via_pw = None
+_play_proc = None
+_speech_epoch = 0
+
+
+def _run_player(cmd):
+    """Запускает плеер и запоминает процесс, чтобы его можно было остановить."""
+    global _play_proc
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _play_proc = proc
+    try:
+        proc.wait(timeout=180)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    finally:
+        if _play_proc is proc:
+            _play_proc = None
+    return proc.returncode
 
 
 def play_wav(path, level=None):
     """Играет wav через PipeWire, при неудаче — через ALSA.
 
-    На всё время звука поднимается audio_guard.audio_playing: микрофон в это
-    время не кормит распознавание, поэтому ЧайОК не слышит сам себя.
+    На всё время звука поднимается audio_guard.audio_playing: основной
+    распознаватель в это время молчит, поэтому ЧайОК не слышит сам себя.
     """
     global _play_via_pw
     level = volume.load() if level is None else max(0.0, min(1.0, level))
@@ -825,17 +949,14 @@ def play_wav(path, level=None):
         with audio_lock:
             if _play_via_pw is not False:
                 try:
-                    res = subprocess.run(["pw-play", f"--volume={level:.2f}", path],
-                                         capture_output=True, timeout=180)
-                    if res.returncode == 0:
+                    if _run_player(["pw-play", f"--volume={level:.2f}", path]) == 0:
                         _play_via_pw = True
                         return
                 except Exception:
                     pass
                 _play_via_pw = False
             try:
-                subprocess.run(["aplay", "-q", "-D", get_spk_device(), path],
-                               capture_output=True, timeout=180)
+                _run_player(["aplay", "-q", "-D", get_spk_device(), path])
             except Exception as e:
                 print("Ошибка воспроизведения:", e)
     finally:
@@ -847,6 +968,30 @@ def play_wav(path, level=None):
 # ========================================
 
 _speech_queue = queue.Queue()
+
+
+def stop_speech():
+    """Обрывает текущую озвучку и очищает очередь фраз."""
+    global _speech_epoch, _play_proc
+    _speech_epoch += 1
+    while True:
+        try:
+            _speech_queue.get_nowait()
+            _speech_queue.task_done()
+        except queue.Empty:
+            break
+    proc = _play_proc
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    audio_guard.audio_playing.clear()
+    return True
 
 
 def _speech_worker():
@@ -917,6 +1062,7 @@ def speak_piper_sync(text):
     text = speech_text(text)
     if not text:
         return
+    epoch = _speech_epoch
     if not os.path.exists(PIPER_PATH) or not os.path.exists(PIPER_MODEL):
         esp_panel.report(esp_panel.NODE_VOICE, esp_panel.STATE_NOT_FOUND)
         return
@@ -937,6 +1083,8 @@ def speak_piper_sync(text):
             print("piper:", res.stderr.decode("utf-8", "replace")[:300])
             esp_panel.report(esp_panel.NODE_VOICE, esp_panel.STATE_DEVICE)
             return
+        if epoch != _speech_epoch:
+            return  # озвучку остановили, пока синтез шёл
         # пока говорим — радио тише
         if radio_mod.player.active():
             radio_mod.player.duck()
@@ -1180,6 +1328,7 @@ def ask_llm_streaming(command, ui_ref):
         if answer:
             dialogue_history.append({"role": "assistant", "content": answer})
             del dialogue_history[:-HISTORY_LIMIT * 2]
+            ui_ref.last_response = answer
             esp_panel.clear(esp_panel.NODE_LLM)
         else:
             ui_ref.response = "Ошибка: нейросеть недоступна."
@@ -1351,6 +1500,25 @@ def handle_timer_command(command):
 def process_command(command):
     command = command.lower().strip()
 
+    if command in ("стоп", "хватит", "замолчи", "тихо", "перестань"):
+        stop_speech()
+        if timer_mod.is_ringing():
+            return timer_mod.stop(), None
+        if radio_mod.player.active():
+            return radio_mod.player.stop(), None
+        return "Остановил.", None
+
+    if command in ("отмена", "отмени", "отменить", "отмени это", "отмени последнее"):
+        stopped = False
+        stop_speech()
+        if timer_mod.is_running() or timer_mod.is_ringing():
+            timer_mod.stop()
+            stopped = True
+        if radio_mod.player.active():
+            radio_mod.player.stop()
+            stopped = True
+        return ("Отменил." if stopped else "Нечего отменять."), None
+
     if any(phrase in command for phrase in
            ("забудь всё", "забудь все", "очисти контекст", "новый разговор", "начнём заново")):
         dialogue_history.clear()
@@ -1447,6 +1615,11 @@ class VoiceEngine:
         self.process = None
         self._muted = False
         self._mic_error = False
+        self._stop_model = None
+        self._stop_rec = None
+        self._barge_active = False
+        self._barge_ignore_until = 0.0
+        threading.Thread(target=self._load_stop_model, daemon=True).start()
         self.level = 0.0          # уровень микрофона 0..1 для индикатора
         self._debug_ts = 0.0
         self._debug_peak = 0
@@ -1470,6 +1643,45 @@ class VoiceEngine:
     def _is_wake_word(self, text):
         compact = text.replace(" ", "").replace("ё", "е")
         return any(word in compact for word in WAKE_COMPACT)
+
+    def _load_stop_model(self):
+        """Малая модель только для «ЧайОК, стоп» во время озвучки."""
+        path = os.path.join(PROJECT_DIR, "vosk-model-small")
+        if not os.path.isdir(path):
+            return
+        try:
+            self._stop_model = vosk.Model(path)
+            print("[barge] модель для остановки озвучки загружена", file=sys.stderr)
+        except Exception as exc:
+            print(f"[barge] {exc}", file=sys.stderr)
+
+    @staticmethod
+    def _is_barge_stop(text):
+        compact = text.replace(" ", "").replace("ё", "е")
+        if not any(word in compact for word in ("стоп", "замолчи", "хватит", "перестань")):
+            return False
+        return "чайок" in compact or "чаек" in compact
+
+    def _barge_stop(self, data):
+        if self._stop_model is None:
+            return
+        try:
+            if self._stop_rec is None:
+                self._stop_rec = vosk.KaldiRecognizer(self._stop_model, AUDIO_RATE)
+            if self._stop_rec.AcceptWaveform(data):
+                text = json.loads(self._stop_rec.Result()).get("text", "").lower()
+                if self._is_barge_stop(text):
+                    stop_speech()
+                    self._barge_ignore_until = time.time() + 2.0
+                    self._stop_rec.Reset()
+            else:
+                part = json.loads(self._stop_rec.PartialResult()).get("partial", "").lower()
+                if self._is_barge_stop(part):
+                    stop_speech()
+                    self._barge_ignore_until = time.time() + 2.0
+                    self._stop_rec.Reset()
+        except Exception:
+            self._stop_rec = None
 
     @staticmethod
     def _amplify(data):
@@ -1555,6 +1767,22 @@ class VoiceEngine:
             self.level = self.level * 0.6 + self._rms(data) * 0.4
             self._debug_mic(data)
             data = self._amplify(data)
+
+            # Пока говорим, основной распознаватель молчит, но малая модель
+            # слушает только «ЧайОК, стоп», чтобы можно было прервать озвучку.
+            playing = audio_guard.audio_playing.is_set()
+            if playing:
+                if not self._barge_active:
+                    self._barge_active = True
+                    self._barge_ignore_until = time.time() + 1.0
+                    if self._stop_rec is not None:
+                        self._stop_rec.Reset()
+                elif time.time() >= self._barge_ignore_until:
+                    self._barge_stop(data)
+            elif self._barge_active:
+                self._barge_active = False
+                if self._stop_rec is not None:
+                    self._stop_rec.Reset()
 
             # поток читаем всегда (иначе ALSA захлёбывается), но пока говорим
             # сами — кадры в распознавание не отдаём
@@ -1697,6 +1925,7 @@ class ChayOKUI:
     def __init__(self):
         self.status = "Ready"
         self.response = "Я ЧайОК, голосовой помощник."
+        self.last_response = self.response
         self.reveal = 0.0          # сколько символов ответа уже показано
         self._last_tick = pygame.time.get_ticks()
         self.subtext = "Скажи 'ЧайОК' или нажми кнопку"
@@ -1712,6 +1941,12 @@ class ChayOKUI:
         self._bg_cache = {}
         self._screen_on = True
         self._brightness_saved = _max_brightness()
+        self.settings_open = False
+        self.settings_message = ""
+        self.calib_start = 0.0
+        self.calib_max = 0.0
+        self.calib_result = ""
+        self.stop_rect = None
         set_backlight(self._brightness_saved)  # выйти из притухания прошлого запуска
 
     def touch(self):
@@ -1806,7 +2041,7 @@ class ChayOKUI:
             ("Прогноз", "прогноз на неделю"),
             ("Радио", "__radio__"),
             ("Будильник", "__alarm_editor__"),
-            ("Редактор", "редактор"),
+            ("", "__settings__"),
             ("Выключить", "__shutdown__"),
         ]
         total_w = len(button_defs) * (btn_w + spacing) - spacing
@@ -1879,8 +2114,189 @@ class ChayOKUI:
             self.show_buttons = False
         self._draw_stop_screen("ТАЙМЕР: время вышло")
 
+    def _settings_rects(self):
+        return {
+            "close": pygame.Rect(716, 16, 48, 44),
+            "accents": [pygame.Rect(40 + index * 70, 96, 44, 44)
+                        for index in range(len(ACCENT_PALETTE))],
+            "calib": pygame.Rect(40, 200, 250, 44),
+            "alarm": pygame.Rect(40, 310, 200, 44),
+            "script": pygame.Rect(260, 310, 200, 44),
+            "reset": pygame.Rect(480, 310, 280, 44),
+        }
+
+    def open_settings(self):
+        self.settings_open = True
+        self.settings_message = ""
+        stop_speech()
+        self.touch()
+        self.update_display()
+
+    def close_settings(self):
+        self.settings_open = False
+        self.touch()
+        self.update_display()
+
+    def _settings_button(self, rect, label, active=False):
+        hover = rect.collidepoint(pygame.mouse.get_pos())
+        color = (COLORS["button_hover"] if hover else
+                 COLORS["primary"] if active else COLORS["button"])
+        draw_rounded_rect(screen, color, rect, radius=8)
+        text = font_button.render(label, True, (255, 255, 255))
+        screen.blit(text, text.get_rect(center=rect.center))
+
+    def _save_settings(self, audio=None, accent=None):
+        cfg = config.as_dict()
+        if accent is not None:
+            cfg.setdefault("ui", {})["accent"] = accent
+        if audio:
+            cfg.setdefault("audio", {}).update(audio)
+        try:
+            config.save(cfg)
+        except Exception as exc:
+            print(f"[settings] {exc}", file=sys.stderr)
+            self.settings_message = "Не удалось сохранить"
+
+    def _start_calibration(self):
+        if not self.voice:
+            self.settings_message = "Микрофон ещё не готов"
+            return
+        self.calib_start = time.time()
+        self.calib_max = 0.0
+        self.calib_result = ""
+        self.settings_message = "Говорите обычным голосом"
+
+    def _finish_calibration(self):
+        global AGC_TARGET, AGC_MAX
+        level = self.calib_max
+        if level < 0.15:
+            target, max_gain = 26000.0, 10.0
+            verdict = "Тихо — усиление повышено"
+        elif level > 0.65:
+            target, max_gain = 17000.0, 4.0
+            verdict = "Громко — усиление снижено"
+        else:
+            target, max_gain = 20000.0, 6.0
+            verdict = "Уровень хороший"
+        AGC_TARGET = target
+        AGC_MAX = max_gain
+        self._save_settings(audio={"agc_target": target, "agc_max": max_gain})
+        self.calib_result = f"{verdict} (уровень {level:.2f})"
+        self.calib_start = 0.0
+        self.settings_message = "Калибровка сохранена"
+
+    def _reset_settings(self):
+        global AGC_TARGET, AGC_MAX
+        apply_accent(ACCENT_DEFAULT)
+        AGC_TARGET = 20000.0
+        AGC_MAX = 6.0
+        self._save_settings(audio={"agc_target": 20000.0, "agc_max": 6.0, "gain": 1.0},
+                            accent=ACCENT_DEFAULT)
+        self.calib_start = 0.0
+        self.calib_result = ""
+        self.settings_message = "Вернул настройки по умолчанию"
+
+    def _draw_settings(self):
+        screen.fill(COLORS["bg"])
+        rects = self._settings_rects()
+        screen.blit(font_status.render("Настройки", True, COLORS["text"]), (40, 20))
+
+        close = rects["close"]
+        draw_rounded_rect(screen, COLORS["button"], close, radius=8)
+        cross = font_status.render("×", True, (255, 255, 255))
+        screen.blit(cross, cross.get_rect(center=close.center))
+
+        screen.blit(font_small.render("АКЦЕНТНЫЙ ЦВЕТ", True, COLORS["text_dim"]), (40, 72))
+        current_name = next((name for name, value, _ in ACCENT_PALETTE
+                             if value.lower() == ACCENT_CURRENT.lower()), "")
+        if current_name:
+            screen.blit(font_small.render(f"· {current_name}", True, COLORS["primary"]), (228, 72))
+        for (_name, value, rgb), rect in zip(ACCENT_PALETTE, rects["accents"]):
+            pygame.draw.circle(screen, rgb, rect.center, 18)
+            if value.lower() == ACCENT_CURRENT.lower():
+                pygame.draw.circle(screen, (255, 255, 255), rect.center, 22, 2)
+
+        screen.blit(font_small.render("МИКРОФОН", True, COLORS["text_dim"]), (40, 178))
+        active = bool(self.calib_start)
+        self._settings_button(rects["calib"],
+                              "Идёт калибровка…" if active else "Калибровать 5 секунд",
+                              active=active)
+        bar = pygame.Rect(310, 200, 450, 44)
+        draw_rounded_rect(screen, COLORS["card_bg"], bar, radius=8)
+        pygame.draw.rect(screen, COLORS["border"], bar, 1, border_radius=8)
+
+        if active:
+            elapsed = time.time() - self.calib_start
+            raw_level = float(getattr(self.voice, "level", 0.0)) if self.voice else 0.0
+            self.calib_max = max(self.calib_max, raw_level)
+            fill = max(0.0, min(1.0, self.calib_max))
+            if fill > 0:
+                draw_rounded_rect(
+                    screen, COLORS["salad"],
+                    pygame.Rect(bar.x + 2, bar.y + 2, int((bar.width - 4) * fill), bar.height - 4),
+                    radius=6)
+            hint = f"Говорите… осталось {max(0, 5 - int(elapsed))} с"
+            if elapsed >= 5:
+                self._finish_calibration()
+                hint = self.calib_result
+        else:
+            hint = self.calib_result or "Нажмите кнопку и скажите любую фразу"
+        screen.blit(font_small.render(hint, True, COLORS["text"]), (310, 250))
+
+        screen.blit(font_small.render("БЫСТРЫЕ КОМАНДЫ", True, COLORS["text_dim"]), (40, 288))
+        self._settings_button(rects["alarm"], "Будильник")
+        self._settings_button(rects["script"], "Команды")
+        self._settings_button(rects["reset"], "Вернуть как было")
+
+        if self.settings_message:
+            screen.blit(font_small.render(self.settings_message, True, COLORS["salad"]), (40, 372))
+        hint = "«ЧайОК, стоп» — прервать озвучку · «повтори» · «отмена»"
+        screen.blit(font_tiny.render(hint, True, COLORS["text_dim"]), (40, 446))
+
+    def _handle_settings_click(self, pos):
+        rects = self._settings_rects()
+        if rects["close"].collidepoint(pos):
+            self.close_settings()
+            return True
+        for (name, value, _rgb), rect in zip(ACCENT_PALETTE, rects["accents"]):
+            if rect.collidepoint(pos):
+                apply_accent(value)
+                self._save_settings(accent=value)
+                self.settings_message = f"Акцент: {name.lower()}"
+                self.touch()
+                self.update_display()
+                return True
+        if rects["calib"].collidepoint(pos):
+            self._start_calibration()
+            self.update_display()
+            return True
+        if rects["alarm"].collidepoint(pos):
+            self.close_settings()
+            threading.Thread(target=open_alarm_editor, daemon=True).start()
+            return True
+        if rects["script"].collidepoint(pos):
+            self.close_settings()
+            threading.Thread(target=open_script_editor, daemon=True).start()
+            return True
+        if rects["reset"].collidepoint(pos):
+            self._reset_settings()
+            self.touch()
+            self.update_display()
+            return True
+        self.touch()
+        return True
+
     def handle_click(self, pos):
         global is_generating
+        if self.settings_open:
+            return self._handle_settings_click(pos)
+        if (self.stop_rect and audio_guard.audio_playing.is_set()
+                and self.stop_rect.collidepoint(pos)):
+            stop_speech()
+            self.response = "Остановил."
+            self.status = "Ready"
+            self.update_display()
+            return True
         if self.idle:
             self.touch()
             self.update_display()
@@ -1920,6 +2336,9 @@ class ChayOKUI:
                     if btn["command"] == "__alarm_editor__":
                         threading.Thread(target=open_alarm_editor, daemon=True).start()
                         self.response = "Открываю редактор будильника."
+                    elif btn["command"] == "__settings__":
+                        self.open_settings()
+                        return True
                     elif btn["command"] == "__radio__":
                         if radio_mod.player.active():
                             self.response = radio_mod.player.stop()
@@ -1944,6 +2363,16 @@ class ChayOKUI:
         global is_generating
         if is_generating:
             return
+        normalized = command.strip().lower().rstrip(" .!…")
+        if normalized in ("повтори", "повтори последнее", "скажи еще раз",
+                          "скажи ещё раз", "еще раз", "ещё раз"):
+            text = self.last_response or "Пока нечего повторять."
+            self.response = text
+            self.status = "Response:"
+            self.reveal = 0.0
+            self.update_display()
+            speak_piper(text)
+            return
         self.status = "Thinking..."
         self.reveal = 0.0
         self.update_display()
@@ -1952,6 +2381,7 @@ class ChayOKUI:
 
         if response is not None:
             self.response = response
+            self.last_response = response
             self.status = "Response:"
             self.weather_data = weather
             self.update_display()
@@ -1967,15 +2397,34 @@ class ChayOKUI:
         self.update_display()
 
     def update_display(self):
+        # отладочные флаги: открыть настройки или разбудить экран один раз
+        if os.path.exists("/tmp/chayok_wake"):
+            try:
+                os.unlink("/tmp/chayok_wake")
+            except Exception:
+                pass
+            self.settings_open = False
+            self.touch()
+        if not self.settings_open and os.path.exists("/tmp/chayok_settings"):
+            try:
+                os.unlink("/tmp/chayok_settings")
+            except Exception:
+                pass
+            self.settings_open = True
         voice_busy = bool(self.voice and getattr(self.voice, "state", "waiting") != "waiting")
         busy = (self.alarm_active or self.timer_active or radio_mod.player.active()
-                or voice_busy or audio_guard.audio_playing.is_set() or is_generating)
+                or voice_busy or audio_guard.audio_playing.is_set() or is_generating
+                or self.settings_open)
         if busy:
             self.last_activity = time.time()
         was_idle = self.idle
         self.idle = not busy and (time.time() - self.last_activity >= IDLE_AFTER)
         if self.idle != was_idle:
             print("[idle] заставка " + ("включена" if self.idle else "скрыта"), file=sys.stderr)
+        if self.settings_open:
+            self._draw_settings()
+            pygame.display.flip()
+            return
         if self.idle:
             # Подсветку не трогаем: у этой DSI-панели баг, экран гаснет
             # вместо притухания. Показываем только заставку с часами.
@@ -2018,7 +2467,14 @@ class ChayOKUI:
         else:
             status_col = COLORS["text"]
         screen.blit(font_status.render(self.status, True, status_col), (30, 88))
-        self._draw_state_indicator(pygame.Rect(SCREEN_WIDTH - 110, 84, 80, 46), now_ms)
+        if audio_guard.audio_playing.is_set():
+            self.stop_rect = pygame.Rect(SCREEN_WIDTH - 200, 74, 170, 52)
+            draw_rounded_rect(screen, (190, 40, 40), self.stop_rect, radius=10)
+            stop_text = font_button.render("СТОП", True, (255, 255, 255))
+            screen.blit(stop_text, stop_text.get_rect(center=self.stop_rect.center))
+        else:
+            self.stop_rect = None
+            self._draw_state_indicator(pygame.Rect(SCREEN_WIDTH - 110, 84, 80, 46), now_ms)
 
         alarm_data = cached_alarm()
         if alarm_data.get("enabled"):
@@ -2096,8 +2552,19 @@ class ChayOKUI:
             for btn in self.buttons:
                 color = COLORS["button_hover"] if btn["rect"].collidepoint(mouse_pos) else COLORS["button"]
                 draw_rounded_rect(screen, color, btn["rect"], radius=8)
-                btn_text = font_button.render(btn["label"], True, (255, 255, 255))
-                screen.blit(btn_text, btn_text.get_rect(center=btn["rect"].center))
+                if btn["command"] == "__settings__":
+                    icon = get_settings_icon()
+                    if icon:
+                        screen.blit(icon, icon.get_rect(center=btn["rect"].center))
+                    else:
+                        draw_gear(screen, btn["rect"].center, 11, (255, 255, 255))
+                else:
+                    icon = get_button_icon(btn["command"])
+                    if icon:
+                        screen.blit(icon, icon.get_rect(center=btn["rect"].center))
+                    else:
+                        btn_text = font_button.render(btn["label"], True, (255, 255, 255))
+                        screen.blit(btn_text, btn_text.get_rect(center=btn["rect"].center))
 
         if self.show_buttons and radio_mod.player.active():
             self._draw_player()

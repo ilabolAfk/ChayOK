@@ -50,6 +50,10 @@ DEFAULT = {
         "chunk": 4000,
         "mic_device": "",
         "spk_device": "",
+        "gain": 1.0,
+        "agc_target": 20000,
+        "agc_max": 6.0,
+        "noise_gate": 200,
     },
     "voice_input": {
         "wake_words": ["С‡Р°Р№РѕРє", "С‡Р°РµРє", "С‡Р°С‘Рє", "С‡Р°Р№ РѕРє"],
@@ -83,6 +87,9 @@ DEFAULT = {
         "host": "0.0.0.0",
         "port": 8000,
         "password": "",
+    },
+    "ui": {
+        "accent": "#00B4FF",
     },
 }
 
