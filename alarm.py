@@ -173,7 +173,10 @@ def play_sound(sound_file, volume=0.75, wait=False):
         esp_panel.report(esp_panel.NODE_ALARM, esp_panel.STATE_NOT_FOUND)
         return False
 
-    level = max(0.0, min(1.0, float(volume) * volume_mod.load()))
+    if volume_mod.system_controlled():
+        level = max(0.0, min(1.0, float(volume)))
+    else:
+        level = max(0.0, min(1.0, float(volume) * volume_mod.load()))
     with _process_lock:
         _kill_process()
         _current_process = _spawn(sound_path, level)

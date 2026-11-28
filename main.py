@@ -962,7 +962,8 @@ def play_wav(path, level=None):
     распознаватель в это время молчит, поэтому ЧайОК не слышит сам себя.
     """
     global _play_via_pw
-    level = volume.load() if level is None else max(0.0, min(1.0, level))
+    level = (1.0 if volume.system_controlled() else volume.load()
+             if level is None else max(0.0, min(1.0, level)))
     audio_guard.audio_playing.set()
     try:
         with audio_lock:

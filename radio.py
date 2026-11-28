@@ -131,7 +131,7 @@ class Radio:
                     break
 
             self.ducked = False
-            self._apply_volume(volume.load())
+            self._apply_volume(1.0 if volume.system_controlled() else volume.load())
             if self.proc.poll() is not None:
                 esp_panel.report(esp_panel.NODE_RADIO, esp_panel.STATE_SERVICE)
                 self.proc = None
@@ -175,20 +175,20 @@ class Radio:
 
     def set_volume(self, fraction):
         volume.save(fraction)
-        self._apply_volume(fraction)
+        self._apply_volume(1.0 if volume.system_controlled() else fraction)
         return fraction
 
     def duck(self):
         if not self.active() or self.ducked:
             return
         self.ducked = True
-        self._apply_volume(volume.load() * DUCK_FACTOR)
+        self._apply_volume(DUCK_FACTOR)
 
     def restore(self):
         if not self.active() or not self.ducked:
             return
         self.ducked = False
-        self._apply_volume(volume.load())
+        self._apply_volume(1.0 if volume.system_controlled() else volume.load())
 
     def describe(self):
         if self.active():
