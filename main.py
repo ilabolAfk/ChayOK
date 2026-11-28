@@ -1442,8 +1442,11 @@ def handle_volume_command(command):
         return _set_volume(volume.load() + 0.1)
     if "громкость" in command or "звук" in command:
         numbers = re.findall(r"\d+", command)
+        if not numbers:
+            numbers = re.findall(r"\d+", calc._numbers_to_digits(command))
         if numbers:
-            return _set_volume(int(numbers[0]) / 100.0)
+            percent = max(0, min(100, int(numbers[0])))
+            return _set_volume(percent / 100.0)
         return volume.describe()
     return None
 
