@@ -12,6 +12,7 @@ import threading
 import time
 
 import config
+import esp_panel
 import volume
 
 BASE_DIR = "/home/pi/ChayOK"
@@ -99,6 +100,7 @@ class Radio:
             if station is not None:
                 self.index = station
             if not self.stations:
+                esp_panel.report(esp_panel.NODE_RADIO, esp_panel.STATE_NOT_FOUND)
                 return None
             self.stop_locked()
 
@@ -107,6 +109,7 @@ class Radio:
             cmd, env = self._player_command(url)
             if not cmd:
                 print("Радио: нет доступного плеера")
+                esp_panel.report(esp_panel.NODE_RADIO, esp_panel.STATE_NOT_FOUND)
                 return None
             try:
                 self.proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL,
@@ -114,6 +117,7 @@ class Radio:
             except Exception as e:
                 print("Радио: не удалось запустить плеер:", e)
                 self.proc = None
+                esp_panel.report(esp_panel.NODE_RADIO, esp_panel.STATE_DEVICE)
                 return None
 
             self.stream_id = None
@@ -128,6 +132,11 @@ class Radio:
 
             self.ducked = False
             self._apply_volume(volume.load())
+            if self.proc.poll() is not None:
+                esp_panel.report(esp_panel.NODE_RADIO, esp_panel.STATE_SERVICE)
+                self.proc = None
+                return None
+            esp_panel.clear(esp_panel.NODE_RADIO)
             print(f"Радио: {self.station_name()}")
             return self.station_name()
 

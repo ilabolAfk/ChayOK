@@ -11,6 +11,7 @@ import time
 
 import requests
 
+import esp_panel
 import notifier
 
 LLM_URL = "http://127.0.0.1:8080/props"
@@ -60,9 +61,13 @@ def monitor(restart_enabled=True, ui=None):
             )
             if restart_enabled and restart():
                 print("[watchdog] перезапуск запущен")
+                esp_panel.report(esp_panel.NODE_LLM, esp_panel.STATE_RESTARTING)
+            else:
+                esp_panel.report(esp_panel.NODE_LLM, esp_panel.STATE_NO_ANSWER)
         else:
             recovered = down_at and (time.time() - down_at) < 300
             print("[watchdog] сервер LLM отвечает")
+            esp_panel.clear(esp_panel.NODE_LLM)
             notifier.notify(
                 "ЧайОК: сервер LLM восстановлен" if recovered else "ЧайОК: сервер LLM поднялся",
                 f"llama-server снова отвечает ({LLM_URL}).\n"

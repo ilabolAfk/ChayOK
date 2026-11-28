@@ -3,3 +3,4 @@ pygame==2.6.1
 requests==2.34.2
 smbus2==0.6.1
 piper-tts==1.8.0
+pyserial==3.5

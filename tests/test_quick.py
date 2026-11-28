@@ -48,12 +48,28 @@ class QuickTest(unittest.TestCase):
         self.assertIn("45", quick.process_quick_command("какая громкость"))
 
     def test_small_talk(self):
-        self.assertEqual(quick.process_quick_command("спасибо"), "Пожалуйста.")
-        self.assertIn("хорошо", quick.process_quick_command("как дела"))
+        self.assertIn(quick.process_quick_command("спасибо"), quick.THANKS_ANSWERS)
+        self.assertIn(quick.process_quick_command("как дела"), quick.HOW_ARE_YOU_ANSWERS)
+        self.assertIn(quick.process_quick_command("как ты себя чувствуешь"),
+                      quick.FEELING_ANSWERS)
+        self.assertIsNotNone(quick.process_quick_command("привет"))
+
+    def test_everyday_formulations(self):
+        phrases = (
+            "привет", "здравствуйте", "добрый вечер", "как поживаешь",
+            "как настроение", "как самочувствие", "ты в порядке",
+            "как тебя зовут", "что ты умеешь", "ты человек",
+            "до свидания", "ты молодец",
+        )
+        for phrase in phrases:
+            answer = quick.process_quick_command(phrase)
+            self.assertIsNotNone(answer, phrase)
+            self.assertTrue(answer.endswith((".", "!", "?")), phrase)
 
     def test_free_questions_go_to_model(self):
         for phrase in ("расскажи про космос", "что такое время",
-                       "почему небо синее", "сколько времени нужно на дорогу"):
+                       "почему небо синее", "сколько времени нужно на дорогу",
+                       "как дела с погодой", "привет как дела с утра"):
             self.assertIsNone(quick.process_quick_command(phrase), phrase)
 
 

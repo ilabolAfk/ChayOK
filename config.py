@@ -68,6 +68,15 @@ DEFAULT = {
     "screen": {
         "width": 800,
         "height": 480,
+        "idle_after": 30,
+    },
+    "esp": {
+        "enabled": True,
+        "port": "/dev/serial0",
+        "baud": 115200,
+        "retry_seconds": 30,
+        "verbose": False,
+        "simulate": False,
     },
     "web": {
         "enabled": True,
@@ -79,6 +88,7 @@ DEFAULT = {
 
 _cache = None
 _lock = threading.Lock()
+LOAD_ERROR = None
 
 
 def _merge(base, overrides):
@@ -93,14 +103,16 @@ def _merge(base, overrides):
 
 def load():
     """Р§РёС‚Р°РµС‚ config.json; РѕС‚СЃСѓС‚СЃС‚РІСѓСЋС‰РёРµ РєР»СЋС‡Рё Р±РµСЂСѓС‚СЃСЏ РёР· DEFAULT."""
-    global _cache
+    global _cache, LOAD_ERROR
     data = {}
     try:
         with open(CONFIG_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
+        LOAD_ERROR = None
     except FileNotFoundError:
-        pass
+        LOAD_ERROR = None
     except Exception as e:
+        LOAD_ERROR = str(e)
         print("config.json:", e)
     with _lock:
         _cache = _merge(DEFAULT, data)

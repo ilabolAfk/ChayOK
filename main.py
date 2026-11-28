@@ -50,6 +50,7 @@ import volume
 import watchdog
 import config
 import webpanel
+import esp_panel
 
 # ========================================
 # НАСТРОЙКИ (читаются из config.json)
@@ -106,8 +107,6 @@ SPK_DEVICE = os.environ.get("CHAYOK_SPK") or config.get("audio", "spk_device", d
 
 SCREEN_WIDTH = int(config.get("screen", "width", default=800))
 SCREEN_HEIGHT = int(config.get("screen", "height", default=480))
-SCREEN_OFF_AFTER = float(config.get("screen", "off_after", default=180))
-DIM_LEVEL = int(config.get("screen", "dim_level", default=25))
 
 
 def _find_backlight():
@@ -149,6 +148,7 @@ def set_backlight(value):
             handle.write(str(int(value)))
     except Exception as exc:
         print(f"[backlight] {exc}", file=sys.stderr)
+
 
 alarm_pending = None
 is_generating = False
@@ -734,7 +734,9 @@ def get_weather_now():
             "Влажность": f"{current['relative_humidity_2m']}%",
             "Ветер": f"{wind} м/с",
         }
+        esp_panel.clear(esp_panel.NODE_NET)
     except Exception as e:
+        esp_panel.report(esp_panel.NODE_NET, esp_panel.STATE_SERVICE)
         return {"Ошибка": str(e)}
 
 
@@ -749,8 +751,10 @@ def get_weather_forecast(days=7):
             result[date_ru] = (f"днём {temperature} "
                                f"{_plural(temperature, 'градус', 'градуса', 'градусов')}, "
                                f"{weather_desc(daily['weather_code'][index])}")
+        esp_panel.clear(esp_panel.NODE_NET)
         return result
     except Exception as e:
+        esp_panel.report(esp_panel.NODE_NET, esp_panel.STATE_SERVICE)
         return {"Ошибка": str(e)}
 
 
@@ -911,7 +915,10 @@ def speech_text(text):
 
 def speak_piper_sync(text):
     text = speech_text(text)
-    if not text or not os.path.exists(PIPER_PATH):
+    if not text:
+        return
+    if not os.path.exists(PIPER_PATH) or not os.path.exists(PIPER_MODEL):
+        esp_panel.report(esp_panel.NODE_VOICE, esp_panel.STATE_NOT_FOUND)
         return
     temp_file = None
     try:
@@ -928,13 +935,16 @@ def speak_piper_sync(text):
         )
         if res.returncode != 0:
             print("piper:", res.stderr.decode("utf-8", "replace")[:300])
+            esp_panel.report(esp_panel.NODE_VOICE, esp_panel.STATE_DEVICE)
             return
         # пока говорим — радио тише
         if radio_mod.player.active():
             radio_mod.player.duck()
         play_wav(temp_file)
+        esp_panel.clear(esp_panel.NODE_VOICE)
     except Exception as e:
         print(f"Ошибка озвучки: {e}")
+        esp_panel.report(esp_panel.NODE_VOICE, esp_panel.STATE_DEVICE)
     finally:
         if radio_mod.player.active():
             radio_mod.player.restore()
@@ -1096,8 +1106,10 @@ def warm_up_llm():
     try:
         requests.post(provider["url"], json=payload, timeout=120)
         print(f"[LLM] прогрев за {time.time() - started:.1f} с", file=sys.stderr)
+        esp_panel.clear(esp_panel.NODE_LLM)
     except Exception as exc:
         print(f"[LLM] прогрев не удался: {exc}", file=sys.stderr)
+        esp_panel.report(esp_panel.NODE_LLM, esp_panel.STATE_NO_ANSWER)
 
 
 def ask_llm_streaming(command, ui_ref):
@@ -1168,15 +1180,18 @@ def ask_llm_streaming(command, ui_ref):
         if answer:
             dialogue_history.append({"role": "assistant", "content": answer})
             del dialogue_history[:-HISTORY_LIMIT * 2]
+            esp_panel.clear(esp_panel.NODE_LLM)
         else:
             ui_ref.response = "Ошибка: нейросеть недоступна."
             speak_piper("Извините, нейросеть недоступна.")
             dialogue_history.pop()
+            esp_panel.report(esp_panel.NODE_LLM, esp_panel.STATE_NO_ANSWER)
     except Exception as e:
         print("[LLM] ошибка:", e)
         ui_ref.response = full_text.strip() or "Ошибка: нейросеть недоступна."
         if dialogue_history and dialogue_history[-1]["role"] == "user":
             dialogue_history.pop()
+        esp_panel.report(esp_panel.NODE_LLM, esp_panel.STATE_EXCEPTION)
     finally:
         ui_ref.status = "Ready"
         is_generating = False
@@ -1413,11 +1428,17 @@ class VoiceEngine:
     def __init__(self, model_path):
         if not os.path.exists(model_path):
             print(f"Модель Vosk не найдена: {model_path}", file=sys.stderr)
+            esp_panel.report(esp_panel.NODE_MIC, esp_panel.STATE_NOT_FOUND)
+            esp_panel.flush(1.0)
             sys.exit(1)
         vosk.SetLogLevel(-1)
         boot_status("Загружаю распознавание речи")
-        self.model = vosk.Model(model_path)
-        self.recognizer = vosk.KaldiRecognizer(self.model, AUDIO_RATE)
+        try:
+            self.model = vosk.Model(model_path)
+            self.recognizer = vosk.KaldiRecognizer(self.model, AUDIO_RATE)
+        except Exception:
+            esp_panel.report(esp_panel.NODE_MIC, esp_panel.STATE_EXCEPTION)
+            raise
         self.running = True
         self.wake_detected = False
         self.command_text = ""
@@ -1425,6 +1446,7 @@ class VoiceEngine:
         self.last_text_time = 0
         self.process = None
         self._muted = False
+        self._mic_error = False
         self.level = 0.0          # уровень микрофона 0..1 для индикатора
         self._debug_ts = 0.0
         self._debug_peak = 0
@@ -1435,8 +1457,14 @@ class VoiceEngine:
         device = get_mic_device()
         cmd = ["arecord", "-D", device, "-f", "S16_LE", "-r", str(AUDIO_RATE),
                "-c", str(AUDIO_CHANNELS), "-t", "raw", "-q"]
-        self.process = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                        stderr=subprocess.DEVNULL, bufsize=10 ** 6)
+        try:
+            self.process = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                            stderr=subprocess.DEVNULL, bufsize=10 ** 6)
+        except Exception as exc:
+            print(f"Микрофон не запустился: {exc}", file=sys.stderr)
+            esp_panel.report(esp_panel.NODE_MIC, esp_panel.STATE_DEVICE)
+            raise
+        esp_panel.clear(esp_panel.NODE_MIC)
         print(f"Микрофон: {device}")
 
     def _is_wake_word(self, text):
@@ -1510,8 +1538,19 @@ class VoiceEngine:
                 continue
             data = self.process.stdout.read(AUDIO_CHUNK)
             if not data:
-                time.sleep(0.05)
+                if self.process.poll() is not None:
+                    if not self._mic_error:
+                        self._mic_error = True
+                        esp_panel.report(esp_panel.NODE_MIC, esp_panel.STATE_DEVICE)
+                        print("Микрофон: поток arecord завершился", file=sys.stderr)
+                    time.sleep(1.0)
+                else:
+                    time.sleep(0.05)
                 continue
+            if self._mic_error:
+                self._mic_error = False
+                esp_panel.clear(esp_panel.NODE_MIC)
+                print("Микрофон: поток восстановлен", file=sys.stderr)
 
             self.level = self.level * 0.6 + self._rms(data) * 0.4
             self._debug_mic(data)
@@ -1938,11 +1977,8 @@ class ChayOKUI:
         if self.idle != was_idle:
             print("[idle] заставка " + ("включена" if self.idle else "скрыта"), file=sys.stderr)
         if self.idle:
-            if time.time() - self.last_activity >= SCREEN_OFF_AFTER:
-                if self._screen_on:
-                    set_backlight(DIM_LEVEL)
-                    self._screen_on = False
-                    print(f"[idle] экран притушен до {DIM_LEVEL}", file=sys.stderr)
+            # Подсветку не трогаем: у этой DSI-панели баг, экран гаснет
+            # вместо притухания. Показываем только заставку с часами.
             self._draw_idle()
             pygame.display.flip()
             return
@@ -2114,6 +2150,9 @@ def install_crash_hook():
     """Необработанное исключение — письмо, а не тихая смерть."""
     def hook(exc_type, exc, tb):
         text = "".join(traceback.format_exception(exc_type, exc, tb))
+        if not esp_panel.status().get("errors"):
+            esp_panel.report(esp_panel.NODE_APP, esp_panel.STATE_EXCEPTION)
+            esp_panel.flush(1.5)
         notifier.notify("ЧайОК: ошибка", text[-2500:], key="crash")
         notifier.flush(4)
         sys.__excepthook__(exc_type, exc, tb)
@@ -2129,6 +2168,8 @@ def alarm_ui_callback(level, label):
 def install_signal_handlers():
     """SIGTERM от systemd — штатная остановка, а не тихая смерть."""
     def handler(signum, frame):
+        esp_panel.report(esp_panel.NODE_APP, esp_panel.STATE_STOPPED)
+        esp_panel.flush(1.0)
         notifier.notify(
             "ЧайОК остановлен",
             f"Получен сигнал {signum}, приложение завершается.\n"
@@ -2140,6 +2181,7 @@ def install_signal_handlers():
             radio_mod.player.stop()
         except Exception:
             pass
+        set_backlight(_max_brightness())
         pygame.quit()
         sys.exit(0)
 
@@ -2150,6 +2192,10 @@ def main():
     global ui, custom_commands, alarm_pending, followup_until, pending_followup
     install_crash_hook()
     install_signal_handlers()
+    esp_panel.from_config(config)
+    esp_panel.ok()
+    if getattr(config, "LOAD_ERROR", None):
+        esp_panel.report(esp_panel.NODE_FILES, esp_panel.STATE_CONFIG)
     boot_status("Запускаю интерфейс")
     os.makedirs(PROJECT_DIR, exist_ok=True)
     os.makedirs(os.path.join(PROJECT_DIR, "sounds"), exist_ok=True)
@@ -2166,7 +2212,10 @@ def main():
     )
     watchdog.start()
     threading.Thread(target=watch_reload, daemon=True).start()
-    webpanel.start(status_provider=panel_status, restart_callback=restart_app)
+    if webpanel.start(status_provider=panel_status, restart_callback=restart_app):
+        esp_panel.clear(esp_panel.NODE_WEB)
+    elif config.get("web", "enabled", default=True):
+        esp_panel.report(esp_panel.NODE_WEB, esp_panel.STATE_NOT_RUNNING)
 
     ui = ChayOKUI()
     ui.update_display()
@@ -2177,6 +2226,7 @@ def main():
     print("Микрофон готов")
     boot_status("Готов к работе")
     ui.update_status("Ready", "Скажи 'ЧайОК' или нажми кнопку")
+    esp_panel.report(esp_panel.NODE_APP, esp_panel.STATE_OK)
     threading.Thread(target=warm_up_llm, daemon=True).start()
 
     running = True
@@ -2237,6 +2287,10 @@ def main():
             key="stop",
         )
         notifier.flush(4)
+        set_backlight(_max_brightness())  # не оставлять панель притушенной
+        esp_panel.report(esp_panel.NODE_APP, esp_panel.STATE_STOPPED)
+        esp_panel.flush(1.0)
+        esp_panel.close()
         pygame.quit()
         sys.exit(0)
 

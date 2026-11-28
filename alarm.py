@@ -19,6 +19,7 @@ import time
 from datetime import datetime
 
 import audio_guard
+import esp_panel
 import volume as volume_mod
 
 try:
@@ -169,6 +170,7 @@ def play_sound(sound_file, volume=0.75, wait=False):
         sound_path = os.path.join(SOUNDS_DIR, sound_file)
     if not os.path.exists(sound_path):
         print(f"Файл не найден: {sound_path}")
+        esp_panel.report(esp_panel.NODE_ALARM, esp_panel.STATE_NOT_FOUND)
         return False
 
     level = max(0.0, min(1.0, float(volume) * volume_mod.load()))
@@ -177,7 +179,9 @@ def play_sound(sound_file, volume=0.75, wait=False):
         _current_process = _spawn(sound_path, level)
         proc = _current_process
     if proc is None:
+        esp_panel.report(esp_panel.NODE_ALARM, esp_panel.STATE_DEVICE)
         return False
+    esp_panel.clear(esp_panel.NODE_ALARM)
     _guard(proc)
     if wait:
         try:
