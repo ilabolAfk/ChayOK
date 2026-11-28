@@ -71,6 +71,25 @@ BASE_DIR = "/home/pi"
 PROJECT_DIR = os.path.join(BASE_DIR, "ChayOK")
 SOUNDS_DIR = os.path.join(PROJECT_DIR, "sounds")
 RELOAD_FLAG = "/tmp/chayok_reload"
+_web_address_cache = None
+
+
+def get_web_address():
+    """IP и порт веб-панели для подписи на экране."""
+    global _web_address_cache
+    if _web_address_cache is None:
+        host = "127.0.0.1"
+        try:
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            probe.settimeout(0.2)
+            probe.connect(("8.8.8.8", 80))
+            host = probe.getsockname()[0]
+            probe.close()
+        except Exception:
+            pass
+        port = int(config.get("web", "port", default=8000))
+        _web_address_cache = f"{host}:{port}"
+    return _web_address_cache
 
 VOSK_MODEL_PATH = os.path.join(PROJECT_DIR, "vosk-model")
 PIPER_PATH = config.get("voice", "piper", default=os.path.join(BASE_DIR, "piper/piper"))
@@ -2168,6 +2187,8 @@ class ChayOKUI:
 
     def _finish_calibration(self):
         global AGC_TARGET, AGC_MAX
+        if not self.calib_start:
+            return
         level = self.calib_max
         if level < 0.15:
             target, max_gain = 26000.0, 10.0
@@ -2488,6 +2509,8 @@ class ChayOKUI:
         if timer_text:
             info_parts.insert(0, timer_text)
         screen.blit(font_tiny.render(" · ".join(info_parts), True, COLORS["text_dim"]), (30, 128))
+        web_label = font_tiny.render(f"веб-панель · {get_web_address()}", True, COLORS["text_dim"])
+        screen.blit(web_label, (SCREEN_WIDTH - 30 - web_label.get_width(), 128))
 
         card_w = SCREEN_WIDTH - 60
         if self.weather_data and "Ошибка" not in self.weather_data:
@@ -2590,6 +2613,70 @@ def panel_status():
     }
 
 
+def _web_calibration_worker(ui_ref, duration=5.0):
+    """Собирает уровень микрофона для калибровки из веб-панели."""
+    started = time.time()
+    peak = 0.0
+    while time.time() - started < duration:
+        try:
+            peak = max(peak, float(getattr(ui_ref.voice, "level", 0.0) or 0.0))
+        except Exception:
+            pass
+        time.sleep(0.05)
+    if ui_ref.calib_start:
+        ui_ref.calib_max = peak
+        ui_ref._finish_calibration()
+
+
+def panel_device():
+    """Состояние устройства для карточки настроек в веб-панели."""
+    result = {
+        "accent": ACCENT_CURRENT,
+        "palette": [{"name": name, "value": value}
+                    for name, value, _ in ACCENT_PALETTE],
+    }
+    if ui:
+        result["level"] = float(getattr(ui.voice, "level", 0.0) or 0.0) if ui.voice else 0.0
+        result["calibrating"] = bool(ui.calib_start)
+        result["remaining"] = (max(0, 5 - int(time.time() - ui.calib_start))
+                                if ui.calib_start else 0)
+        result["calib_result"] = ui.calib_result
+    return result
+
+
+def panel_set_accent(value):
+    allowed = {item.lower() for _, item, _ in ACCENT_PALETTE}
+    value = str(value)
+    if value.lower() not in allowed:
+        return {"error": "неизвестный акцент"}
+    apply_accent(value)
+    cfg = config.as_dict()
+    cfg.setdefault("ui", {})["accent"] = value
+    config.save(cfg)
+    if ui:
+        ui.touch()
+    return panel_device()
+
+
+def panel_calibrate():
+    if not ui or not ui.voice:
+        return {"error": "микрофон ещё не готов"}
+    if not ui.calib_start:
+        ui.calib_start = time.time()
+        ui.calib_max = 0.0
+        ui.calib_result = ""
+        threading.Thread(target=_web_calibration_worker, args=(ui,), daemon=True).start()
+    return panel_device()
+
+
+def panel_reset():
+    if not ui:
+        return {"error": "интерфейс ещё не готов"}
+    ui._reset_settings()
+    ui.touch()
+    return panel_device()
+
+
 def restart_app():
     """Перезапуск на месте: ставим флаг, наблюдатель сделает execv."""
     try:
@@ -2679,7 +2766,9 @@ def main():
     )
     watchdog.start()
     threading.Thread(target=watch_reload, daemon=True).start()
-    if webpanel.start(status_provider=panel_status, restart_callback=restart_app):
+    if webpanel.start(status_provider=panel_status, restart_callback=restart_app,
+                      device_provider=panel_device, accent_callback=panel_set_accent,
+                      calibrate_callback=panel_calibrate, reset_callback=panel_reset):
         esp_panel.clear(esp_panel.NODE_WEB)
     elif config.get("web", "enabled", default=True):
         esp_panel.report(esp_panel.NODE_WEB, esp_panel.STATE_NOT_RUNNING)

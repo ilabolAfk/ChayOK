@@ -20,6 +20,10 @@ import volume
 
 _status_provider = None
 _restart_callback = None
+_device_provider = None
+_accent_callback = None
+_calibrate_callback = None
+_reset_callback = None
 PIPER_DIR = "/home/pi/piper"
 BASE_DIR = "/home/pi/ChayOK"
 UPDATE_LOG = "/tmp/chayok_update.log"
@@ -157,6 +161,13 @@ PAGE = """<!DOCTYPE html>
  button.red { background:#8f2d2d; }
  button:active { opacity:.75; }
  .status { font-size:14px; color:#8fa4bd; }
+ .accents { display:flex; gap:10px; flex-wrap:wrap; margin-top:4px; }
+ .accents button { width:42px; height:42px; border-radius:50%; border:2px solid transparent;
+                   padding:0; min-width:0; }
+ .accents button.active { border-color:#e8f0fa; box-shadow:0 0 0 2px #00b4ff; }
+ .level { height:10px; background:#0f1520; border:1px solid #24303f; border-radius:99px;
+          overflow:hidden; margin-top:8px; }
+ .level > div { height:100%; width:0; background:#7ee0a5; transition:width .08s linear; }
  .big { font-size:26px; font-weight:600; color:#e8f0fa; }
  input, select, textarea { background:#0f1520; color:#cfd8e6; border:1px solid #24303f;
         border-radius:8px; padding:8px; font-size:15px; width:100%; box-sizing:border-box; }
@@ -246,6 +257,21 @@ PAGE = """<!DOCTYPE html>
     <button class="alt" onclick="api('alarm',{enabled:false})">Выключить</button>
   </div>
   <div class="status" id="alarm_state" style="margin-top:8px"></div>
+</div>
+
+<div class="card">
+  <div class="status">Устройство</div>
+  <label>Акцентный цвет</label>
+  <div class="row accents" id="accent_row"></div>
+  <label>Микрофон</label>
+  <div class="row">
+    <button onclick="calibrateMic()">Калибровать 5 секунд</button>
+    <div class="status" id="calib_state" style="flex:1">микрофон не готов</div>
+  </div>
+  <div class="level"><div id="level_fill"></div></div>
+  <div class="row" style="margin-top:10px">
+    <button class="alt" onclick="resetDevice()">Вернуть как было</button>
+  </div>
 </div>
 
 <div class="card">
@@ -435,6 +461,47 @@ async function saveAlarm() {
   refresh();
 }
 
+async function loadDevice() {
+  try {
+    const res = await fetch('/api/device', {headers: {'X-Token': token}});
+    if (!res.ok) return;
+    const d = await res.json();
+    const row = document.getElementById('accent_row');
+    if (!row.dataset.filled && d.palette) {
+      row.innerHTML = d.palette.map(p =>
+        `<button title="${p.name}" data-accent="${p.value}" style="background:${p.value}" onclick="setAccent('${p.value}')"></button>`
+      ).join('');
+      row.dataset.filled = '1';
+    }
+    [...row.children].forEach(b => b.classList.toggle('active',
+      (b.dataset.accent || '').toLowerCase() === (d.accent || '').toLowerCase()));
+    const level = Math.max(0, Math.min(1, Number(d.level) || 0));
+    document.getElementById('level_fill').style.width = Math.round(level * 100) + '%';
+    const state = document.getElementById('calib_state');
+    if (d.calibrating) state.textContent = 'калибровка, осталось ' + d.remaining + ' с';
+    else if (d.calib_result) state.textContent = d.calib_result;
+    else state.textContent = level ? 'уровень микрофона ' + Math.round(level * 100) + '%'
+                                   : 'микрофон не готов';
+  } catch (e) {}
+}
+
+async function setAccent(value) {
+  await api('accent', {value});
+  loadDevice();
+}
+
+async function calibrateMic() {
+  await api('calibrate', {});
+  loadDevice();
+}
+
+async function resetDevice() {
+  if (!confirm('Вернуть настройки устройства по умолчанию?')) return;
+  await api('reset', {});
+  loadDevice();
+  loadSettings();
+}
+
 async function restartApp() {
   if (!confirm('Перезапустить ЧайОК?')) return;
   const res = await api('restart', {});
@@ -468,8 +535,10 @@ async function pollUpdate() {
 }
 
 loadVoices().then(loadSettings);
+loadDevice();
 refresh();
 setInterval(refresh, 3000);
+setInterval(loadDevice, 1000);
 
 const HW_LEN = 60;
 const HW = {cpu: [], ram: [], temp: [], gpu: []};
@@ -566,6 +635,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/config":
             self._json(config.as_dict())
             return
+        if path == "/api/device":
+            self._json(_device_provider() if _device_provider else {})
+            return
         if path == "/api/voices":
             files = sorted(glob.glob(os.path.join(PIPER_DIR, "*.onnx")))
             self._json({"voices": files})
@@ -637,6 +709,27 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"volume": volume.percent()})
                 return
 
+            if path == "/api/accent":
+                if not _accent_callback:
+                    self._json({"error": "настройки устройства недоступны"}, 500)
+                else:
+                    self._json(_accent_callback(data.get("value", "")))
+                return
+
+            if path == "/api/calibrate":
+                if not _calibrate_callback:
+                    self._json({"error": "калибровка недоступна"}, 500)
+                else:
+                    self._json(_calibrate_callback())
+                return
+
+            if path == "/api/reset":
+                if not _reset_callback:
+                    self._json({"error": "сброс недоступен"}, 500)
+                else:
+                    self._json(_reset_callback())
+                return
+
             if path == "/api/config":
                 self._json(config.save(data))
                 return
@@ -664,15 +757,21 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, "not found", "text/plain")
 
 
-def start(status_provider=None, restart_callback=None):
+def start(status_provider=None, restart_callback=None, device_provider=None,
+          accent_callback=None, calibrate_callback=None, reset_callback=None):
     """Поднимает панель в фоновом потоке (если включена в конфиге)."""
-    global _status_provider, _restart_callback
+    global _status_provider, _restart_callback, _device_provider
+    global _accent_callback, _calibrate_callback, _reset_callback
     if not config.get("web", "enabled", default=True):
         print("веб-панель выключена в конфиге")
         return None
 
     _status_provider = status_provider
     _restart_callback = restart_callback
+    _device_provider = device_provider
+    _accent_callback = accent_callback
+    _calibrate_callback = calibrate_callback
+    _reset_callback = reset_callback
 
     host = config.get("web", "host", default="0.0.0.0")
     port = int(config.get("web", "port", default=8000))
@@ -684,5 +783,5 @@ def start(status_provider=None, restart_callback=None):
         return None
 
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    print(f"Веб-панель: http://{host}:{port}")
+    print("Веб-панель запущена")
     return server
