@@ -174,7 +174,7 @@ OFFLINE_ANSWERS = (
 )
 
 CREATOR_ANSWERS = (
-    "Меня собрал Илья на Raspberry Pi 4 — код открыт на GitHub.",
+    "Меня собрали на Raspberry Pi 4 — код открыт на GitHub.",
     "Это учебный проект на Python и Raspberry Pi, исходники открыты.",
     "Меня собрали из малины, микрофона, экрана и открытого кода.",
 )
