@@ -1646,6 +1646,9 @@ class VoiceEngine:
         self.level = 0.0          # уровень микрофона 0..1 для индикатора
         self._debug_ts = 0.0
         self._debug_peak = 0
+        self.calibrating = False
+        self.calib_captures = []
+        self.calib_live_text = ""
         self._start_arecord()
         threading.Thread(target=self._listen_loop, daemon=True).start()
 
@@ -1766,6 +1769,16 @@ class VoiceEngine:
         """Окно после ответа: слушаем уточнение без слова-активатора."""
         return bool(text) and time.time() < followup_until
 
+    def _capture_for_calib(self, text):
+        """Копит уникальные произнесённые варианты слова для калибровки."""
+        compact = text.replace(" ", "").replace("ё", "е")
+        # размер до здравого смысла (обычно 2–4 слова)
+        word = compact[:24]
+        if word and word not in self.calib_captures:
+            self.calib_captures.append(word)
+            self.last_text_time = time.time()
+        self.calib_live_text = text
+
     def _listen_loop(self):
         while self.running:
             if not self.process or not self.process.stdout:
@@ -1824,10 +1837,13 @@ class VoiceEngine:
 
             if self.recognizer.AcceptWaveform(data):
                 res = json.loads(self.recognizer.Result())
-                text = res.get("text", "").lower()
+                text = res.get("text", "").lower().strip()
                 if text and os.path.exists(MIC_DEBUG_FLAG):
                     print(f"[mic] финал: {text}", file=sys.stderr)
-                if self.state == "waiting":
+                if self.calibrating:
+                    if text:
+                        self._capture_for_calib(text)
+                elif self.state == "waiting":
                     if self._is_wake_word(text) or self._in_followup(text):
                         self._start_listening()
                 elif self.state == "listening":
@@ -1837,7 +1853,9 @@ class VoiceEngine:
             else:
                 part = json.loads(self.recognizer.PartialResult())
                 pt = part.get("partial", "").lower()
-                if pt:
+                if self.calibrating:
+                    self.calib_live_text = pt
+                elif pt:
                     if self.state == "waiting" and self._is_wake_word(pt):
                         self._start_listening()
                     elif self.state == "listening":
@@ -2187,7 +2205,13 @@ class ChayOKUI:
         self.calib_start = time.time()
         self.calib_max = 0.0
         self.calib_result = ""
-        self.settings_message = "Говорите обычным голосом"
+        self.voice.calibrating = True
+        self.voice.calib_captures = []
+        self.voice.calib_live_text = ""
+        self.voice.recognizer.Reset()
+        self.voice.state = "waiting"
+        self.voice.wake_detected = False
+        self.settings_message = "Скажите „ЧайОК“ 3 раза"
 
     def _finish_calibration(self):
         global AGC_TARGET, AGC_MAX
@@ -2208,7 +2232,30 @@ class ChayOKUI:
         self._save_settings(audio={"agc_target": target, "agc_max": max_gain})
         self.calib_result = f"{verdict} (уровень {level:.2f})"
         self.calib_start = 0.0
-        self.settings_message = "Калибровка сохранена"
+        if self.voice:
+            self.voice.calibrating = False
+            self.voice.calib_live_text = ""
+        variants = self._merge_wake_words()
+        self.settings_message = f"Калибровка сохранена · слова: {variants}"
+
+    def _merge_wake_words(self):
+        """Дополняет wake_words распознанными вариантами и обновляет конфиг."""
+        global WAKE_WORDS, WAKE_COMPACT
+        captures = [str(c).strip() for c in
+                    getattr(getattr(self, "voice", None), "calib_captures", []) or []]
+        merged = []
+        for word in list(WAKE_WORDS) + captures:
+            if word and word not in merged:
+                merged.append(word)
+        try:
+            cfg = config.as_dict()
+            cfg.setdefault("voice_input", {})["wake_words"] = merged
+            config.save(cfg)
+        except Exception as exc:
+            print(f"[settings] не сохранить wake_words: {exc}", file=sys.stderr)
+        WAKE_WORDS = merged
+        WAKE_COMPACT = [word.replace(" ", "").replace("ё", "е") for word in merged]
+        return ", ".join(merged)
 
     def _reset_settings(self):
         global AGC_TARGET, AGC_MAX
@@ -2219,6 +2266,10 @@ class ChayOKUI:
                             accent=ACCENT_DEFAULT)
         self.calib_start = 0.0
         self.calib_result = ""
+        if self.voice:
+            self.voice.calibrating = False
+            self.voice.calib_captures = []
+            self.voice.calib_live_text = ""
         self.settings_message = "Вернул настройки по умолчанию"
 
     def _draw_settings(self):
@@ -2260,12 +2311,14 @@ class ChayOKUI:
                     screen, COLORS["salad"],
                     pygame.Rect(bar.x + 2, bar.y + 2, int((bar.width - 4) * fill), bar.height - 4),
                     radius=6)
-            hint = f"Говорите… осталось {max(0, 5 - int(elapsed))} с"
-            if elapsed >= 5:
+            got = len(getattr(self.voice, "calib_captures", [])) if self.voice else 0
+            live = (getattr(self.voice, "calib_live_text", "") if self.voice else "").strip()
+            hint = f"Скажите „ЧайОК“ — услышал {got}/3 · {live or 'слушаю…'}"
+            if elapsed >= 5 or got >= 3:
                 self._finish_calibration()
                 hint = self.calib_result
         else:
-            hint = self.calib_result or "Нажмите кнопку и скажите любую фразу"
+            hint = self.calib_result or "Нажмите кнопку и скажите «ЧайОК» 3 раза"
         screen.blit(font_small.render(hint, True, COLORS["text"]), (310, 250))
 
         screen.blit(font_small.render("БЫСТРЫЕ КОМАНДЫ", True, COLORS["text_dim"]), (40, 288))
@@ -2645,6 +2698,8 @@ def panel_device():
         result["remaining"] = (max(0, 5 - int(time.time() - ui.calib_start))
                                 if ui.calib_start else 0)
         result["calib_result"] = ui.calib_result
+        result["live"] = (getattr(ui.voice, "calib_live_text", "") if ui.voice else "").strip()
+        result["captures"] = list(getattr(ui.voice, "calib_captures", [])) if ui.voice else []
     return result
 
 
@@ -2666,9 +2721,7 @@ def panel_calibrate():
     if not ui or not ui.voice:
         return {"error": "микрофон ещё не готов"}
     if not ui.calib_start:
-        ui.calib_start = time.time()
-        ui.calib_max = 0.0
-        ui.calib_result = ""
+        ui._start_calibration()
         threading.Thread(target=_web_calibration_worker, args=(ui,), daemon=True).start()
     return panel_device()
 
