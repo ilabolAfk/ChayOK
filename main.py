@@ -1835,7 +1835,16 @@ class VoiceEngine:
                 self._muted = False
                 self.recognizer.Reset()
 
-            if self.recognizer.AcceptWaveform(data):
+            try:
+                accepted = self.recognizer.AcceptWaveform(data)
+            except Exception as exc:
+                print(f"[mic] распознавание сброшено: {exc}", file=sys.stderr)
+                try:
+                    self.recognizer = vosk.KaldiRecognizer(self.model, AUDIO_RATE)
+                except Exception:
+                    pass
+                continue
+            if accepted:
                 res = json.loads(self.recognizer.Result())
                 text = res.get("text", "").lower().strip()
                 if text and os.path.exists(MIC_DEBUG_FLAG):
@@ -2215,7 +2224,6 @@ class ChayOKUI:
         self.voice.calibrating = True
         self.voice.calib_captures = []
         self.voice.calib_live_text = ""
-        self.voice.recognizer.Reset()
         self.voice.state = "waiting"
         self.voice.wake_detected = False
         self.settings_message = "Скажите любое слово — сохраню как алиас «ЧайОК»"
@@ -2319,7 +2327,7 @@ class ChayOKUI:
                     pygame.Rect(bar.x + 2, bar.y + 2, int((bar.width - 4) * fill), bar.height - 4),
                     radius=6)
             got = len(getattr(self.voice, "calib_captures", [])) if self.voice else 0
-            live = (getattr(self.voice, "calib_live_text", "") if self.voice else "").strip()
+            live = (getattr(self.voice, "calib_live_text", "") if self.voice else "").strip()[:40]
             hint = f"Слышу: {live or '…'} · вариантов {got}"
             if elapsed >= 5 or got >= 3:
                 self._finish_calibration()
@@ -2334,7 +2342,10 @@ class ChayOKUI:
         self._settings_button(rects["reset"], "Вернуть как было")
 
         if self.settings_message:
-            screen.blit(font_small.render(self.settings_message, True, COLORS["salad"]), (40, 372))
+            lines = wrap_text(self.settings_message, font_small, SCREEN_WIDTH - 80)[:2]
+            for index, line in enumerate(lines):
+                screen.blit(font_small.render(line, True, COLORS["salad"]),
+                            (40, 372 + index * 22))
         hint = "«ЧайОК, стоп» — прервать озвучку · «повтори» · «отмена»"
         screen.blit(font_tiny.render(hint, True, COLORS["text_dim"]), (40, 446))
 
