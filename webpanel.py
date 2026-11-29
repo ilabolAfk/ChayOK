@@ -265,7 +265,7 @@ PAGE = """<!DOCTYPE html>
   <div class="row accents" id="accent_row"></div>
   <label>Микрофон</label>
   <div class="row">
-    <button onclick="calibrateMic()">Калибровать 5 секунд</button>
+    <button onclick="calibrateMic()">Калибровать алиасы</button>
     <div class="status" id="calib_state" style="flex:1">микрофон не готов</div>
   </div>
   <div class="level"><div id="level_fill"></div></div>

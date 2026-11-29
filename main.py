@@ -1770,9 +1770,9 @@ class VoiceEngine:
         return bool(text) and time.time() < followup_until
 
     def _capture_for_calib(self, text):
-        """Копит уникальные произнесённые варианты слова для калибровки."""
+        """Копит любое услышанное слово как алиас для «ЧайОК»."""
         compact = text.replace(" ", "").replace("ё", "е")
-        # размер до здравого смысла (обычно 2–4 слова)
+        # размер до здравого смысла (обычно 1–3 слова)
         word = compact[:24]
         if word and word not in self.calib_captures:
             self.calib_captures.append(word)
@@ -2218,7 +2218,7 @@ class ChayOKUI:
         self.voice.recognizer.Reset()
         self.voice.state = "waiting"
         self.voice.wake_detected = False
-        self.settings_message = "Скажите „ЧайОК“ 3 раза"
+        self.settings_message = "Скажите любое слово — сохраню как алиас «ЧайОК»"
 
     def _finish_calibration(self):
         global AGC_TARGET, AGC_MAX
@@ -2243,7 +2243,7 @@ class ChayOKUI:
             self.voice.calibrating = False
             self.voice.calib_live_text = ""
         variants = self._merge_wake_words()
-        self.settings_message = f"Калибровка сохранена · слова: {variants}"
+        self.settings_message = f"Калибровка сохранена · алиасы: {variants}"
 
     def _merge_wake_words(self):
         """Дополняет wake_words распознанными вариантами и обновляет конфиг."""
@@ -2302,7 +2302,7 @@ class ChayOKUI:
         screen.blit(font_small.render("МИКРОФОН", True, COLORS["text_dim"]), (40, 178))
         active = bool(self.calib_start)
         self._settings_button(rects["calib"],
-                              "Идёт калибровка…" if active else "Калибровать 5 секунд",
+                              "Идёт калибровка…" if active else "Калибровать алиасы",
                               active=active)
         bar = pygame.Rect(310, 200, 450, 44)
         draw_rounded_rect(screen, COLORS["card_bg"], bar, radius=8)
@@ -2320,12 +2320,12 @@ class ChayOKUI:
                     radius=6)
             got = len(getattr(self.voice, "calib_captures", [])) if self.voice else 0
             live = (getattr(self.voice, "calib_live_text", "") if self.voice else "").strip()
-            hint = f"Скажите „ЧайОК“ — услышал {got}/3 · {live or 'слушаю…'}"
+            hint = f"Слышу: {live or '…'} · вариантов {got}"
             if elapsed >= 5 or got >= 3:
                 self._finish_calibration()
                 hint = self.calib_result
         else:
-            hint = self.calib_result or "Нажмите кнопку и скажите «ЧайОК» 3 раза"
+            hint = self.calib_result or "Нажмите кнопку и скажите любое слово — сохраню алиас «ЧайОК»"
         screen.blit(font_small.render(hint, True, COLORS["text"]), (310, 250))
 
         screen.blit(font_small.render("БЫСТРЫЕ КОМАНДЫ", True, COLORS["text_dim"]), (40, 288))
