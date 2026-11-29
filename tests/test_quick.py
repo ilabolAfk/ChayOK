@@ -66,10 +66,28 @@ class QuickTest(unittest.TestCase):
             self.assertIsNotNone(answer, phrase)
             self.assertTrue(answer.endswith((".", "!", "?")), phrase)
 
+    def test_extended_everyday(self):
+        phrases = (
+            "какой сегодня день", "какое завтра число",
+            "сколько дней до нового года", "какое сейчас время года",
+            "где ты живешь", "какая у тебя модель", "тебе нужен интернет",
+            "какая версия", "кто тебя создал", "какой у тебя экран",
+            "сколько у тебя памяти", "сколько радиостанций",
+            "расскажи анекдот", "расскажи стих", "спой песню",
+            "ты спишь", "что тебе снится", "мне скучно",
+            "я тебя люблю", "ты глупый", "помощь", "как тебя разбудить",
+        )
+        for phrase in phrases:
+            answer = quick.process_quick_command(phrase)
+            self.assertIsNotNone(answer, phrase)
+            self.assertIsInstance(answer, str, phrase)
+
     def test_free_questions_go_to_model(self):
         for phrase in ("расскажи про космос", "что такое время",
                        "почему небо синее", "сколько времени нужно на дорогу",
-                       "как дела с погодой", "привет как дела с утра"):
+                       "как дела с погодой", "привет как дела с утра",
+                       "расскажи про историю чая", "что такое осень",
+                       "как работает интернет", "почему идет дождь"):
             self.assertIsNone(quick.process_quick_command(phrase), phrase)
 
 

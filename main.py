@@ -1939,7 +1939,14 @@ SCREEN_CROP = {"radio": (1.55, 1.0)}
 def screen_background(kind):
     """Фон под экран: bg_<kind>_<season> → bg_<kind> → bg_<season>."""
     month = datetime.date.today().month
-    season = "winter" if month in (9, 10, 11, 12, 1, 2) else "summer"
+    if month in (3, 4, 5):
+        season = "spring"
+    elif month in (6, 7, 8):
+        season = "summer"
+    elif month in (9, 10, 11):
+        season = "autumn"
+    else:
+        season = "winter"
     for stem in (f"bg_{kind}_{season}", f"bg_{kind}", f"bg_{season}"):
         for ext in (".jpg", ".png"):
             path = os.path.join(PROJECT_DIR, stem + ext)
