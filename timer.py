@@ -1,88 +1,103 @@
-"""Таймер ЧайОК: отсчёт, затем звонок melody1, пока не остановят.
+"""Несколько таймеров с именами. По сроку — звонок melody1, пока не остановят.
 
-Команды: «таймер на 5 минут», «напомни через 20 минут», «стоп».
-Пока звонок идёт, микрофон глухой (флаг в audio_guard ставит alarm.play_sound).
+Совместимость со старым API сохранена: start(seconds, label), stop(),
+is_running(), is_ringing(), remaining(), describe().
 """
 
+import itertools
 import threading
 import time
 
 import alarm
 
-_state = {
-    "running": False,
-    "ringing": False,
-    "target": 0.0,
-    "label": "",
-}
-_stop = threading.Event()
 _lock = threading.Lock()
+_stop = threading.Event()
 _thread = None
+_timers = []
+_seq = itertools.count(1)
+_LAST = {}
 
 
-def _ring_until_stopped():
-    """Играет мелодию по кругу до остановки."""
-    while not _stop.is_set():
-        if not alarm.play_sound("melody1.mp3", volume=0.95):
-            # файла нет — хотя бы не крутимся вхолостую
-            _stop.wait(5)
-            continue
-        while not _stop.is_set():
-            proc = alarm._current_process
-            if proc is None or proc.poll() is not None:
-                break
-            _stop.wait(0.2)
+def _snapshot():
+    with _lock:
+        return [dict(timer) for timer in _timers]
 
 
-def _run(seconds, label):
+def _find(timer_id):
+    for timer in _timers:
+        if timer["id"] == timer_id:
+            return timer
+    return None
+
+
+def _ensure_thread():
     global _thread
-    deadline = time.time() + seconds
-    while not _stop.is_set():
-        left = deadline - time.time()
-        if left <= 0:
-            break
-        _stop.wait(min(0.5, left))
-
-    if _stop.is_set():
+    if _thread is not None and _thread.is_alive():
         return
-
-    with _lock:
-        _state["ringing"] = True
-        _state["running"] = False
-        _state["target"] = 0.0
-
-    print(f"ТАЙМЕР: время вышло ({label})")
-    _ring_until_stopped()
-
-    with _lock:
-        _state["ringing"] = False
-
-
-def start(seconds, label=""):
-    global _thread
-    seconds = max(1, int(seconds))
-    stop(silent=True)
     _stop.clear()
-    with _lock:
-        _state["running"] = True
-        _state["ringing"] = False
-        _state["target"] = time.time() + seconds
-        _state["label"] = label
-    _thread = threading.Thread(target=_run, args=(seconds, label), daemon=True)
+    _thread = threading.Thread(target=_run, daemon=True)
     _thread.start()
-    return seconds
+
+
+def start(seconds, label="", name=""):
+    """Ставит ещё один таймер и возвращает его id."""
+    seconds = max(1, int(seconds))
+    timer = {
+        "id": next(_seq),
+        "name": (name or "").strip(),
+        "target": time.time() + seconds,
+        "seconds": seconds,
+        "ringing": False,
+    }
+    with _lock:
+        _timers.append(timer)
+    _LAST["id"] = timer["id"]
+    _ensure_thread()
+    return timer["id"]
+
+
+def list_timers():
+    now = time.time()
+    return [
+        {
+            "id": timer["id"],
+            "name": timer["name"],
+            "left": max(0, int(round(timer["target"] - now))),
+            "seconds": timer["seconds"],
+            "ringing": timer["ringing"],
+        }
+        for timer in _snapshot()
+    ]
+
+
+def cancel(timer_id=None, name=None):
+    global _timers
+    with _lock:
+        before = len(_timers)
+        if timer_id is not None:
+            _timers = [timer for timer in _timers if timer["id"] != timer_id]
+        elif name:
+            key = name.strip().lower()
+            _timers = [timer for timer in _timers
+                       if key and key not in timer["name"].lower()]
+        else:
+            _timers = []
+        left = len(_timers)
+    if left == 0:
+        _stop.set()
+        try:
+            alarm._kill_process()
+        except Exception:
+            pass
+    return before != left
 
 
 def stop(silent=False):
-    """Гасит и отсчёт, и звонок."""
-    # состояние читаем и сбрасываем ДО убийства плеера: иначе поток звонка
-    # успевает сам снять флаг ringing и мы соврём «не запущен»
+    """Гасит все таймеры и звонок."""
+    global _timers
     with _lock:
-        was = _state["running"] or _state["ringing"]
-        _state["running"] = False
-        _state["ringing"] = False
-        _state["target"] = 0.0
-        _state["label"] = ""
+        was = bool(_timers)
+        _timers = []
     _stop.set()
     try:
         alarm._kill_process()
@@ -90,38 +105,75 @@ def stop(silent=False):
         pass
     if silent:
         return None
-    return "Таймер выключен" if was else "Таймер не запущен"
+    return "Таймеры выключены" if was else "Таймеров нет"
 
 
 def is_running():
-    with _lock:
-        return _state["running"]
+    return any(not timer["ringing"] for timer in _snapshot())
 
 
 def is_ringing():
-    with _lock:
-        return _state["ringing"]
+    return any(timer["ringing"] for timer in _snapshot())
 
 
 def remaining():
-    with _lock:
-        if not _state["running"]:
-            return None
-        left = _state["target"] - time.time()
-    return max(0, int(round(left)))
+    lefts = [timer["target"] - time.time() for timer in _snapshot()]
+    if not lefts:
+        return None
+    return max(0, int(round(min(lefts))))
 
 
 def describe():
-    """Короткая строка для экрана: «Таймер 04:32»."""
-    with _lock:
-        ringing = _state["ringing"]
-    if ringing:
+    """Короткая строка для экрана: ближайший таймер или «время вышло»."""
+    timers = _snapshot()
+    if any(timer["ringing"] for timer in timers):
         return "Таймер: время вышло"
-    left = remaining()
-    if left is None:
+    if not timers:
         return ""
+    timer = min(timers, key=lambda item: item["target"])
+    left = max(0, int(round(timer["target"] - time.time())))
     minutes, seconds = divmod(left, 60)
     if minutes >= 60:
         hours, minutes = divmod(minutes, 60)
-        return f"Таймер {hours}:{minutes:02d}:{seconds:02d}"
-    return f"Таймер {minutes:02d}:{seconds:02d}"
+        body = f"{hours}:{minutes:02d}:{seconds:02d}"
+    else:
+        body = f"{minutes:02d}:{seconds:02d}"
+    name = (timer.get("name") or "").strip()
+    if name:
+        short = name if len(name) <= 18 else name[:17] + "…"
+        return f"{short} {body}"
+    more = len(timers) - 1
+    suffix = f" +{more}" if more > 0 else ""
+    return f"Таймер {body}{suffix}"
+
+
+def _run():
+    while not _stop.is_set():
+        due = None
+        with _lock:
+            for timer in _timers:
+                if not timer["ringing"] and timer["target"] <= time.time():
+                    timer["ringing"] = True
+                    due = dict(timer)
+                    break
+        if due is None:
+            _stop.wait(0.5)
+            continue
+
+        print(f"ТАЙМЕР: время вышло ({due['name'] or due['id']})")
+        while not _stop.is_set():
+            with _lock:
+                if _find(due["id"]) is None:
+                    break
+            if not alarm.play_sound("melody1.mp3", volume=0.95):
+                _stop.wait(2)
+                continue
+            while not _stop.is_set():
+                proc = alarm._current_process
+                if proc is None or proc.poll() is not None:
+                    break
+                _stop.wait(0.2)
+
+        with _lock:
+            if _find(due["id"]) is not None:
+                _find(due["id"])["ringing"] = False

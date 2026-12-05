@@ -4,9 +4,11 @@
 в домашней сети: http://<ip>:8000
 """
 
+import base64
 import glob
 import json
 import os
+import re
 import subprocess
 import threading
 import urllib.parse
@@ -16,6 +18,7 @@ import alarm
 import config
 import radio as radio_mod
 import timer as timer_mod
+import reminders
 import volume
 
 _status_provider = None
@@ -27,6 +30,8 @@ _reset_callback = None
 PIPER_DIR = "/home/pi/piper"
 BASE_DIR = "/home/pi/ChayOK"
 UPDATE_LOG = "/tmp/chayok_update.log"
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
 
 
 def _password():
@@ -147,48 +152,196 @@ PAGE = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
 <title>ЧайОК</title>
 <style>
- :root { color-scheme: dark; }
- body { margin:0; padding:16px; font:16px/1.4 -apple-system, "Segoe UI", Roboto, sans-serif;
-        background:#0b0e14; color:#cfd8e6; }
- h1 { font-size:20px; margin:0 0 4px; color:#00b4ff; }
- .sub { color:#6b7c93; font-size:13px; margin-bottom:14px; }
- .card { background:#141a24; border:1px solid #1e2a3a; border-radius:12px;
-         padding:14px; margin-bottom:12px; }
- .row { display:flex; gap:8px; flex-wrap:wrap; align-items:flex-end; }
- button { background:#0d5f8f; color:#fff; border:0; border-radius:9px;
-          padding:10px 14px; font-size:15px; }
- button.alt { background:#1d2734; }
- button.red { background:#8f2d2d; }
- button:active { opacity:.75; }
- .status { font-size:14px; color:#8fa4bd; }
- .accents { display:flex; gap:10px; flex-wrap:wrap; margin-top:4px; }
- .accents button { width:42px; height:42px; border-radius:50%; border:2px solid transparent;
-                   padding:0; min-width:0; }
- .accents button.active { border-color:#e8f0fa; box-shadow:0 0 0 2px #00b4ff; }
- .level { height:10px; background:#0f1520; border:1px solid #24303f; border-radius:99px;
-          overflow:hidden; margin-top:8px; }
- .level > div { height:100%; width:0; background:#7ee0a5; transition:width .08s linear; }
- .big { font-size:26px; font-weight:600; color:#e8f0fa; }
- input, select, textarea { background:#0f1520; color:#cfd8e6; border:1px solid #24303f;
-        border-radius:8px; padding:8px; font-size:15px; width:100%; box-sizing:border-box; }
- textarea { min-height:110px; }
- label { font-size:13px; color:#8fa4bd; display:block; margin:10px 0 4px; }
- .field { flex:1; min-width:130px; }
- .ok { color:#7ee0a5; }
- .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:10px; }
- .metric { background:#0f1520; border:1px solid #24303f; border-radius:9px;
-           padding:8px 9px; min-width:0; }
- .mhead { display:flex; justify-content:space-between; align-items:baseline; gap:6px;
-          font-size:12px; color:#8fa4bd; }
- .mhead span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
- .mhead b { font-size:15px; color:#e8f0fa; font-weight:600; white-space:nowrap; }
- .spark { display:block; width:100%; height:40px; margin-top:4px; }
- .spark polyline { fill:none; stroke-width:2; stroke-linejoin:round; stroke-linecap:round; }
+/* ЧайОК — тёмная тема для панели */
+:root {
+  color-scheme: dark;
+  --bg: #070d10;
+  --bg-glow: #0d1a1a;
+  --card: #0f191c;
+  --card-hi: #16252a;
+  --line: #1e3236;
+  --text: #e6f0ee;
+  --dim: #7f9797;
+  --accent: #22c39a;
+  --accent-2: #2fb6d9;
+  --warn: #e0a63c;
+  --danger: #d3564f;
+  --radius: 16px;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  padding: 24px 20px 48px;
+  font: 15px/1.5 "Segoe UI", Roboto, sans-serif;
+  color: var(--text);
+  background:
+    radial-gradient(1200px 600px at 15% -10%, rgba(34, 195, 154, .16), transparent 60%),
+    radial-gradient(900px 500px at 95% 0%, rgba(47, 182, 217, .12), transparent 55%),
+    var(--bg);
+  min-height: 100vh;
+  max-width: 1180px;
+  margin-inline: auto;
+}
+
+h1 {
+  font-size: 30px;
+  letter-spacing: .5px;
+  margin: 0;
+  font-weight: 700;
+}
+
+h1 span { color: var(--accent); }
+.sub { color: var(--dim); font-size: 13px; margin-bottom: 20px; }
+
+.card {
+  background: linear-gradient(180deg, var(--card-hi), var(--card) 40%);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 18px;
+  margin-bottom: 16px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, .35);
+}
+
+.card > .status:first-child {
+  text-transform: uppercase;
+  letter-spacing: 1.4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  margin-bottom: 12px;
+}
+
+.row { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; }
+
+button {
+  background: linear-gradient(180deg, #1f3a40, #16282d);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 11px 16px;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: transform .12s ease, background .18s ease, border-color .18s ease;
+}
+
+button:hover { border-color: var(--accent); background: #1b3136; }
+button:active { transform: translateY(1px) scale(.99); }
+
+button.primary {
+  background: linear-gradient(180deg, #2fd6a8, #14a281);
+  color: #04231b;
+  border-color: transparent;
+  font-weight: 700;
+}
+
+button.alt { background: #142126; }
+button.red { background: #3a1c1b; border-color: #5c2a27; color: #ffb0ab; }
+
+.hero { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+.badge {
+  display: inline-flex; align-items: center; gap: 8px;
+  background: rgba(34, 195, 154, .12);
+  border: 1px solid rgba(34, 195, 154, .35);
+  color: #8ff0d4; border-radius: 999px; padding: 6px 14px; font-size: 12px;
+}
+.badge i {
+  width: 8px; height: 8px; border-radius: 50%; background: var(--accent);
+  box-shadow: 0 0 10px var(--accent);
+}
+
+.big { font-size: 28px; font-weight: 700; }
+.status { font-size: 13px; color: var(--dim); }
+.ok { color: #7ee0a5; }
+
+label { font-size: 12px; color: var(--dim); display: block; margin: 12px 0 6px; }
+
+input, select, textarea {
+  background: #0a1417;
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 11px 12px;
+  font-size: 14px;
+  width: 100%;
+  outline: none;
+  transition: border-color .18s ease, box-shadow .18s ease;
+}
+
+input:focus, select:focus, textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(34, 195, 154, .15);
+}
+
+textarea { min-height: 120px; resize: vertical; }
+.field { flex: 1; min-width: 150px; }
+
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+
+.metric {
+  background: #0a1417;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 12px;
+  min-width: 0;
+}
+
+.mhead {
+  display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
+  font-size: 12px; color: var(--dim);
+}
+
+.mhead span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mhead b { font-size: 18px; color: var(--text); font-weight: 700; }
+
+.spark { display: block; width: 100%; height: 44px; margin-top: 6px; }
+.spark polyline { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+
+.accents { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 6px; }
+.accents button {
+  width: 44px; height: 44px; border-radius: 50%; padding: 0; min-width: 0;
+  border: 2px solid transparent;
+}
+.accents button.active { border-color: #fff; box-shadow: 0 0 0 3px rgba(34, 195, 154, .35); }
+
+.level {
+  height: 10px; background: #0a1417; border: 1px solid var(--line);
+  border-radius: 99px; overflow: hidden; margin-top: 10px;
+}
+.level > div {
+  height: 100%; width: 0;
+  background: linear-gradient(90deg, var(--accent-2), var(--accent));
+  transition: width .08s linear;
+}
+
+#timers_list > div, #rem_list > div {
+  padding: 8px 0;
+  border-bottom: 1px dashed rgba(127, 151, 151, .2);
+}
+#timers_list > div:last-child, #rem_list > div:last-child { border-bottom: 0; }
+
+pre {
+  background: #08100f; border: 1px solid var(--line); border-radius: 12px;
+  padding: 10px; font-size: 12px; max-height: 200px; overflow: auto;
+}
+
+@media (max-width: 640px) {
+  body { padding: 16px 12px 40px; }
+  h1 { font-size: 24px; }
+  .big { font-size: 22px; }
+}
 </style>
 </head>
 <body>
-<h1>ЧайОК</h1>
-<div class="sub" id="sub">подключаюсь…</div>
+<div class="hero">
+  <div>
+    <h1>Чай<span>ОК</span></h1>
+    <div class="sub" id="sub">подключаюсь…</div>
+  </div>
+  <div class="badge"><i></i>локальный помощник</div>
+</div>
 
 <div class="card">
   <div class="row" style="justify-content:space-between;align-items:baseline">
@@ -323,6 +476,71 @@ PAGE = """<!DOCTYPE html>
 </div>
 
 <div class="card">
+  <div class="status">Экран</div>
+  <label>Отладочная строка под часами (будильник, звук, веб-панель)</label>
+  <select id="v_debug">
+    <option value="1">показывать</option>
+    <option value="0">скрыть</option>
+  </select>
+  <label style="margin-top:12px">Подложка под текстом ответа</label>
+  <div class="row">
+    <div class="field"><select id="v_bgimg"></select></div>
+    <div class="field"><label>Видимость, %</label>
+      <input id="v_bgalpha" type="number" min="0" max="100" step="5"></div>
+  </div>
+  <div class="row" style="margin-top:10px;align-items:center">
+    <input id="bg_file" type="file" accept="image/png,image/jpeg,image/webp" style="display:none">
+    <button onclick="document.getElementById('bg_file').click()">Загрузить свою</button>
+    <span id="bg_state" class="status" style="margin:0"></span>
+  </div>
+</div>
+
+<div class="card">
+  <div class="status">Таймеры</div>
+  <div id="timers_list"></div>
+  <div class="row" style="margin-top:10px">
+    <div class="field"><label>Минут</label>
+      <input id="t_min" type="number" min="1" max="1440" value="5"></div>
+    <div class="field"><label>Имя (необязательно)</label>
+      <input id="t_name" placeholder="паста"></div>
+    <div class="field"><button onclick="addTimer()">Поставить</button></div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="status">Напоминания</div>
+  <div id="rem_list"></div>
+  <div class="row" style="margin-top:10px">
+    <div class="field"><label>Текст</label>
+      <input id="r_text" placeholder="позвонить маме"></div>
+    <div class="field"><label>Через, мин</label>
+      <input id="r_min" type="number" min="1" max="1440" value="10"></div>
+    <div class="field"><button onclick="addReminder()">Напомнить</button></div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="status">Обои экрана</div>
+  <div class="row">
+    <div class="field"><label>Экран</label>
+      <select id="v_wall_target">
+        <option value="main">Основной</option>
+        <option value="radio">Радио</option>
+        <option value="idle">Часы</option>
+      </select></div>
+    <div class="field"><label>Картинка из wallpapers</label>
+      <select id="v_wall_image"></select></div>
+  </div>
+  <div class="row" style="margin-top:10px;align-items:center;flex-wrap:wrap">
+    <input id="wall_file" type="file" accept="image/png,image/jpeg,image/webp" style="display:none">
+    <button onclick="document.getElementById('wall_file').click()">Загрузить и поставить</button>
+    <button onclick="applyWallpaper()">Поставить выбранную</button>
+    <button class="red" onclick="resetWallpaper()">Сбросить</button>
+    <span id="wall_state" class="status" style="margin:0"></span>
+  </div>
+</div>
+
+<div class="card">
   <div class="status">Панель</div>
   <div class="row">
     <div class="field"><label>Порт</label>
@@ -398,6 +616,25 @@ async function loadVoices() {
   }).join('');
 }
 
+async function loadImages(selected) {
+  const data = await api('images');
+  const sel = document.getElementById('v_bgimg');
+  const list = (data && data.images) || [];
+  sel.innerHTML = '<option value="">— нет —</option>' +
+    list.map(n => `<option value="${n}">${n}</option>`).join('');
+  sel.value = selected || '';
+}
+
+async function loadWallpapers(selected) {
+  const data = await api('wallpapers');
+  const sel = document.getElementById('v_wall_image');
+  const list = (data && data.wallpapers) || [];
+  const current = data && data.current ? data.current[document.getElementById('v_wall_target').value] : '';
+  sel.innerHTML = '<option value="">— стандартные —</option>' +
+    list.map(n => `<option value="${n}">${n}</option>`).join('');
+  sel.value = selected || current || '';
+}
+
 async function loadSettings() {
   cfg = await api('config');
   if (!cfg) return;
@@ -415,6 +652,11 @@ async function loadSettings() {
   set('v_lon', cfg.weather.longitude);
   set('v_port', cfg.web.port);
   set('v_pw', cfg.web.password || '');
+  const screen = cfg.screen || {};
+  set('v_debug', screen.debug_line === false ? '0' : '1');
+  await loadImages(screen.answer_image || '');
+  await loadWallpapers();
+  set('v_bgalpha', Math.round((screen.answer_alpha || 0) / 255 * 100));
   document.getElementById('cfg_state').textContent = '';
 }
 
@@ -436,6 +678,11 @@ async function saveSettings() {
   updated.weather.longitude = num('v_lon', 37.6173);
   updated.web.port = Math.round(num('v_port', 8000));
   updated.web.password = val('v_pw');
+  updated.screen = updated.screen || {};
+  updated.screen.debug_line = val('v_debug') !== '0';
+  updated.screen.answer_image = val('v_bgimg');
+  updated.screen.answer_alpha = Math.round(
+      Math.max(0, Math.min(100, num('v_bgalpha', 35))) * 255 / 100);
 
   const saved = await api('config', updated);
   if (saved) {
@@ -534,11 +781,133 @@ async function pollUpdate() {
   }
 }
 
+document.getElementById('bg_file').addEventListener('change', async (event) => {
+  const file = event.target.files[0];
+  if (!file) return;
+  const status = document.getElementById('bg_state');
+  status.textContent = 'загрузка…';
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  }
+  const saved = await api('images/upload', {name: file.name, data: btoa(binary)});
+  event.target.value = '';
+  if (saved && saved.name) {
+    status.textContent = 'загружено: ' + saved.name;
+    await loadImages(saved.name);
+  } else {
+    status.textContent = 'не вышло';
+  }
+});
+
+document.getElementById('wall_file').addEventListener('change', async (event) => {
+  const file = event.target.files[0];
+  if (!file) return;
+  const status = document.getElementById('wall_state');
+  status.textContent = 'загрузка…';
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  }
+  const saved = await api('wallpaper', {
+    target: document.getElementById('v_wall_target').value,
+    name: file.name, data: btoa(binary),
+  });
+  event.target.value = '';
+  if (saved) {
+    status.textContent = 'поставлено: ' + saved.name;
+    await loadWallpapers(saved.name);
+  } else {
+    status.textContent = 'не вышло';
+  }
+});
+
+document.getElementById('v_wall_target').addEventListener('change', () => loadWallpapers());
+
+async function applyWallpaper() {
+  const status = document.getElementById('wall_state');
+  const saved = await api('wallpaper', {
+    target: document.getElementById('v_wall_target').value,
+    name: document.getElementById('v_wall_image').value,
+  });
+  status.textContent = saved && saved.name ? 'поставлено: ' + saved.name : 'стандартные';
+}
+
+async function resetWallpaper() {
+  const status = document.getElementById('wall_state');
+  const saved = await api('wallpaper', {
+    target: document.getElementById('v_wall_target').value, name: '',
+  });
+  status.textContent = saved ? 'вернул стандартные' : 'не вышло';
+  await loadWallpapers('');
+}
+
+async function loadTimers() {
+  const data = await api('timers');
+  if (!data) return;
+  const box = document.getElementById('timers_list');
+  const rem = document.getElementById('rem_list');
+  const timers = (data.timers || []).map(item => {
+    const minutes = Math.floor(item.left / 60);
+    const seconds = String(item.left % 60).padStart(2, '0');
+    const left = String(minutes).padStart(2, '0') + ':' + seconds;
+    return `<div class="row" style="align-items:center;margin:4px 0">`
+      + `<span style="flex:1">${item.name || 'таймер'} — ${left}</span>`
+      + `<button class="red" onclick="cancelTimer(${item.id})">Убрать</button></div>`;
+  }).join('');
+  box.innerHTML = timers || '<div class="status">нет активных</div>';
+
+  const now = Date.now() / 1000;
+  const items = (data.reminders || []).map(item => {
+    const left = Math.max(0, Math.round(item.due - now));
+    const minutes = Math.floor(left / 60);
+    const seconds = String(left % 60).padStart(2, '0');
+    return `<div class="row" style="align-items:center;margin:4px 0">`
+      + `<span style="flex:1">${item.text} — через ${minutes}:${seconds}</span>`
+      + `<button class="red" onclick="cancelReminder(${item.id})">Убрать</button></div>`;
+  }).join('');
+  rem.innerHTML = items || '<div class="status">нет напоминаний</div>';
+}
+
+async function addTimer() {
+  await api('timer', {
+    minutes: Number(document.getElementById('t_min').value || 5),
+    name: document.getElementById('t_name').value,
+  });
+  document.getElementById('t_name').value = '';
+  loadTimers();
+}
+
+async function cancelTimer(id) {
+  await api('timer', {action: 'cancel', id});
+  loadTimers();
+}
+
+async function addReminder() {
+  const text = document.getElementById('r_text').value.trim();
+  if (!text) return;
+  await api('reminder', {
+    text,
+    minutes: Number(document.getElementById('r_min').value || 10),
+  });
+  document.getElementById('r_text').value = '';
+  loadTimers();
+}
+
+async function cancelReminder(id) {
+  await api('reminder', {action: 'cancel', id});
+  loadTimers();
+}
+
 loadVoices().then(loadSettings);
 loadDevice();
 refresh();
+loadTimers();
 setInterval(refresh, 3000);
 setInterval(loadDevice, 1000);
+setInterval(loadTimers, 3000);
 
 const HW_LEN = 60;
 const HW = {cpu: [], ram: [], temp: [], gpu: []};
@@ -629,6 +998,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/status":
             self._json(_status())
             return
+        if path == "/api/timers":
+            self._json({"timers": timer_mod.list_timers(),
+                        "reminders": reminders.items()})
+            return
         if path == "/api/metrics":
             self._json(_metrics())
             return
@@ -641,6 +1014,33 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/voices":
             files = sorted(glob.glob(os.path.join(PIPER_DIR, "*.onnx")))
             self._json({"voices": files})
+            return
+        if path == "/api/images":
+            images = []
+            for folder in (BASE_DIR, os.path.join(BASE_DIR, "wallpapers")):
+                if not os.path.isdir(folder):
+                    continue
+                for name in sorted(os.listdir(folder)):
+                    if os.path.splitext(name)[1].lower() in IMAGE_EXTS and name not in images:
+                        images.append(name)
+            self._json({"images": images})
+            return
+        if path == "/api/wallpapers":
+            folder = os.path.join(BASE_DIR, "wallpapers")
+            items = []
+            if os.path.isdir(folder):
+                for name in sorted(os.listdir(folder)):
+                    if os.path.splitext(name)[1].lower() in IMAGE_EXTS:
+                        items.append(name)
+            screen_cfg = config.get("screen", default={}) or {}
+            self._json({
+                "wallpapers": items,
+                "current": {
+                    "main": screen_cfg.get("wallpaper_main", ""),
+                    "radio": screen_cfg.get("wallpaper_radio", ""),
+                    "idle": screen_cfg.get("wallpaper_idle", ""),
+                },
+            })
             return
         if path == "/api/update/log":
             lines = []
@@ -677,13 +1077,32 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/timer":
-                if data.get("action") == "stop":
+                action = data.get("action", "start")
+                if action == "stop":
                     self._json({"result": timer_mod.stop()})
+                elif action == "cancel":
+                    ok = timer_mod.cancel(int(data.get("id") or 0))
+                    self._json({"result": "убрал" if ok else "нет такого"})
                 else:
                     seconds = int(data.get("seconds") or int(data.get("minutes", 5)) * 60)
-                    timer_mod.start(seconds, "веб-панель")
-                    self._json({"result": f"Таймер на {seconds // 60} мин" if seconds >= 60
-                                else f"Таймер на {seconds} с"})
+                    name = str(data.get("name", "")).strip()
+                    timer_mod.start(seconds, "веб-панель", name=name)
+                    label = f"«{name}» " if name else ""
+                    self._json({"result": f"Таймер {label}на {seconds // 60} мин"
+                                if seconds >= 60 else f"Таймер {label}на {seconds} с"})
+                return
+
+            if path == "/api/reminder":
+                if data.get("action") == "cancel":
+                    ok = reminders.cancel(int(data.get("id") or 0))
+                    self._json({"result": "убрал" if ok else "нет такого"})
+                    return
+                text = str(data.get("text", "")).strip()
+                if not text:
+                    raise ValueError("нужен текст напоминания")
+                seconds = int(data.get("seconds") or int(data.get("minutes", 10)) * 60)
+                item = reminders.add(text, seconds)
+                self._json({"result": "добавлено", "id": item["id"]})
                 return
 
             if path == "/api/alarm":
@@ -732,6 +1151,53 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/config":
                 self._json(config.save(data))
+                return
+
+            if path == "/api/images/upload":
+                name = os.path.basename(str(data.get("name", ""))).strip()
+                if not name or not re.fullmatch(r"[\w .\-()]{1,80}", name):
+                    raise ValueError("имя файла: буквы, цифры, пробел, точка, дефис")
+                if os.path.splitext(name)[1].lower() not in IMAGE_EXTS:
+                    raise ValueError("нужен png, jpg или webp")
+                raw = base64.b64decode(str(data.get("data", "")), validate=True)
+                if not raw:
+                    raise ValueError("пустой файл")
+                if len(raw) > MAX_IMAGE_BYTES:
+                    raise ValueError("файл больше 8 МБ")
+                with open(os.path.join(BASE_DIR, name), "wb") as handle:
+                    handle.write(raw)
+                self._json({"result": "загружено", "name": name})
+                return
+
+            if path == "/api/wallpaper":
+                target = str(data.get("target", "main"))
+                if target not in ("main", "radio", "idle"):
+                    raise ValueError("неизвестный экран")
+                folder = os.path.join(BASE_DIR, "wallpapers")
+                os.makedirs(folder, exist_ok=True)
+                name = os.path.basename(str(data.get("name", ""))).strip()
+                payload = data.get("data")
+                if payload:
+                    if not name or not re.fullmatch(r"[\w .\-()]{1,80}", name):
+                        raise ValueError("имя файла: буквы, цифры, пробел, точка, дефис")
+                    if os.path.splitext(name)[1].lower() not in IMAGE_EXTS:
+                        raise ValueError("нужен png, jpg или webp")
+                    raw = base64.b64decode(str(payload), validate=True)
+                    if not raw:
+                        raise ValueError("пустой файл")
+                    if len(raw) > MAX_IMAGE_BYTES:
+                        raise ValueError("файл больше 8 МБ")
+                    stem, ext = os.path.splitext(name)
+                    safe = re.sub(r"[^\w .\-()]", "_", stem).strip() or "wallpaper"
+                    name = f"{target}_{safe}{ext.lower()}"
+                    with open(os.path.join(folder, name), "wb") as handle:
+                        handle.write(raw)
+                elif name and not os.path.exists(os.path.join(folder, name)):
+                    raise ValueError("такой картинки нет в wallpapers")
+                cfg = config.as_dict()
+                cfg.setdefault("screen", {})[f"wallpaper_{target}"] = name
+                config.save(cfg)
+                self._json({"result": "обои обновлены", "target": target, "name": name})
                 return
 
             if path == "/api/update":

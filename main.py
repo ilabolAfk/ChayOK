@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """
 ЧайОК — версия 2 (Pi 4, Bonsai 1.7B через llama.cpp)
 Потоковая генерация, озвучка по предложениям, анекдоты и радио
@@ -6,6 +6,7 @@
 
 import datetime
 import glob
+import hashlib
 import json
 import math
 import os
@@ -27,7 +28,7 @@ import vosk
 
 try:
     import tkinter as tk
-    from tkinter import scrolledtext
+    from tkinter import scrolledtext, ttk
     HAS_TK = True
 except ImportError:
     HAS_TK = False
@@ -46,11 +47,15 @@ import audio_guard
 import notifier
 import radio as radio_mod
 import timer as timer_mod
+import reminders
 import volume
 import watchdog
 import config
 import webpanel
 import esp_panel
+import speech_cache
+import speech_split
+import wallpapers as wallpapers_mod
 
 # ========================================
 # НАСТРОЙКИ (читаются из config.json)
@@ -64,12 +69,17 @@ VOICE_REPLACEMENTS = config.get("voice", "replace", default={})
 PROTEIN_HINTS = ("аминокислот", "полимер", "клетк", "мышц", "хрящ",
                  "углевод", "нуклеин", "фермент", "протеин")
 COMMAND_SILENCE = float(config.get("voice_input", "command_silence", default=2.5))
+# если распознанный текст не меняется столько секунд — заканчиваем фразу раньше
+EARLY_ENDPOINT = float(config.get("voice_input", "early_endpoint", default=1.2))
+EARLY_ENDPOINT_MIN_WORDS = int(config.get("voice_input", "early_endpoint_words", default=2))
 HISTORY_LIMIT = int(config.get("llm", "history_limit", default=4))
 FOLLOWUP_SECONDS = float(config.get("voice_input", "followup_seconds", default=5))
 
 BASE_DIR = "/home/pi"
 PROJECT_DIR = os.path.join(BASE_DIR, "ChayOK")
 SOUNDS_DIR = os.path.join(PROJECT_DIR, "sounds")
+ACTIVATION_SOUND = os.path.join(SOUNDS_DIR, "activation.wav")
+THINKING_SOUND = os.path.join(SOUNDS_DIR, "thinking.wav")
 RELOAD_FLAG = "/tmp/chayok_reload"
 _web_address_cache = None
 
@@ -97,6 +107,8 @@ PIPER_MODEL = config.get("voice", "model",
                          default=os.path.join(BASE_DIR, "piper/ru_RU-ruslan-medium.onnx"))
 PIPER_LENGTH_SCALE = str(config.get("voice", "length_scale", default=1.05))
 PIPER_SENTENCE_SILENCE = str(config.get("voice", "sentence_silence", default=0.35))
+PHRASES_DIR = os.path.join(PROJECT_DIR, "phrases")
+PHRASES_LIMIT = 600
 
 # --- LLM: список провайдеров по порядку, первый доступный и отвечает ---
 LLM_PROVIDERS = config.get("llm", "providers", default=[{
@@ -109,6 +121,9 @@ LLM_TIMEOUT = (int(config.get("llm", "timeout_connect", default=5)),
                int(config.get("llm", "timeout_read", default=180)))
 LLM_SYSTEM_PROMPT = config.get("llm", "system_prompt", default="Ты — ЧайОК.")
 MAX_SENTENCES = max(1, int(config.get("llm", "max_sentences", default=2)))
+# длинную фразу рвём по запятой, чтобы озвучка началась раньше
+SOFT_SPLIT_CHARS = int(config.get("llm", "soft_split_chars", default=70))
+SOFT_MIN_CHARS = int(config.get("llm", "soft_min_chars", default=25))
 
 CITY = config.get("weather", "city", default="Москва")
 
@@ -400,7 +415,7 @@ def draw_glow_line(surface, color, start, end, width=2):
 
 
 # ========================================
-# ИКОНКИ ПОГОДЫ (векторно, без картинок)
+# РРљРћРќРљР ПОГОДЫ (векторно, без картинок)
 # ========================================
 
 ICON_SUN = (255, 205, 60)
@@ -609,19 +624,94 @@ def get_battery_level():
 
 
 KEYBOARD_LAYOUTS = {
-    "ru": ("йцукенгшщзхъ", "фывапролджэ", "ячсмитьбюё"),
-    "en": ("qwertyuiop", "asdfghjkl", "zxcvbnm"),
+    "ru": ["йцукенгшщзхъ", "фывапролджэ", "ячсмитьбю"],
+    "en": ["qwertyuiop", "asdfghjkl", "zxcvbnm"],
 }
 KEYBOARD_DIGITS = "1234567890-.,!?"
-KEY_BUTTON_COLOR = "#0078C8"   # как COLORS["button"] на экране устройства
+PHONE_ROWS = (("1", "2", "3"), ("4", "5", "6"), ("7", "8", "9"), ("←", "0", "OK"))
+
+TK_BG = "#0e151d"
+TK_CARD = "#16212c"
+TK_CARD_HI = "#20303f"
+TK_TEXT = "#e8f0f7"
+TK_DIM = "#8ea3b6"
+TK_ACCENT = "#12a8d6"
+TK_ACCENT_HI = "#22bdec"
+TK_OK = "#18b98b"
+TK_WARN = "#e0a63c"
+TK_DANGER = "#d9534f"
+KEY_BUTTON_COLOR = TK_ACCENT
+TK_FONT = "DejaVu Sans"
 
 
-def round_keypad(parent, rows, callback, diameter=40, gap=6, width=780):
-    """Клавиши-кружки на canvas: у tkinter нет круглых кнопок."""
+def tk_prepare(root, title, size):
+    """Тёмная тема вместо системного «серого» tkinter."""
+    root.title(title)
+    root.geometry(size)
+    root.configure(bg=TK_BG)
+    try:
+        root.tk.call("tk", "scaling", 1.1)
+    except tk.TclError:
+        pass
+    style = ttk.Style(root)
+    try:
+        style.theme_use("clam")
+    except tk.TclError:
+        pass
+    style.configure("TButton", background=TK_CARD, foreground=TK_TEXT,
+                    borderwidth=0, focusthickness=0, padding=(14, 9))
+    style.map("TButton", background=[("active", TK_CARD_HI)])
+    style.configure("TRadiobutton", background=TK_BG, foreground=TK_TEXT,
+                    indicatorcolor=TK_CARD, focuscolor=TK_BG)
+    style.map("TRadiobutton", background=[("active", TK_BG)])
+    style.configure("TCombobox", fieldbackground=TK_CARD, background=TK_CARD,
+                    foreground=TK_TEXT, arrowcolor=TK_TEXT, borderwidth=0)
+    style.map("TCombobox", fieldbackground=[("readonly", TK_CARD)],
+              foreground=[("readonly", TK_TEXT)])
+    style.configure("Dark.Treeview", background=TK_CARD, fieldbackground=TK_CARD,
+                    foreground=TK_TEXT, borderwidth=0, rowheight=32,
+                    bordercolor=TK_BG, lightcolor=TK_BG, darkcolor=TK_BG,
+                    font=(TK_FONT, 11))
+    style.configure("Dark.Treeview.Heading", background=TK_CARD, foreground=TK_DIM,
+                    bordercolor=TK_BG, lightcolor=TK_BG, darkcolor=TK_BG)
+    style.map("Dark.Treeview",
+              background=[("selected", TK_ACCENT)],
+              foreground=[("selected", "#04252f")])
+    style.configure("Dark.Vertical.TScrollbar", background=TK_CARD,
+                    troughcolor=TK_BG, borderwidth=0, arrowcolor=TK_DIM,
+                    bordercolor=TK_BG, lightcolor=TK_BG, darkcolor=TK_BG,
+                    gripcount=0, arrowsize=12)
+    return style
+
+
+def tk_button(parent, text, command, kind="ghost", font_size=11, width=None):
+    colors = {
+        "accent": (TK_ACCENT, "#ffffff", TK_ACCENT_HI),
+        "ok": (TK_OK, "#04140f", "#25d6a6"),
+        "warn": ("#3a2f18", TK_WARN, "#4a3c1e"),
+        "danger": ("#3a1f1e", "#ff9a95", "#4a2726"),
+        "ghost": (TK_CARD, TK_TEXT, TK_CARD_HI),
+    }
+    bg, fg, active = colors.get(kind, colors["ghost"])
+    bold = "bold" if kind in ("accent", "ok") else "normal"
+    button = tk.Button(parent, text=text, command=command, bg=bg, fg=fg,
+                       activebackground=active, activeforeground=fg,
+                       relief="flat", bd=0, highlightthickness=0,
+                       font=(TK_FONT, font_size, bold), cursor="hand2",
+                       padx=14, pady=8)
+    if width:
+        button.config(width=width)
+    return button
+
+
+def round_keypad(parent, rows, callback, diameter=40, gap=6, width=780,
+                 fill=TK_ACCENT, text_color="#ffffff"):
+    """Круглые клавиши на canvas: у tkinter нет круглых кнопок."""
     line_h = diameter + gap
     canvas = tk.Canvas(parent, width=width, height=len(rows) * line_h,
-                       highlightthickness=0)
+                       highlightthickness=0, bg=TK_BG)
     canvas.pack()
+    text_size = max(12, int(diameter * 0.34))
     for row_index, row in enumerate(rows):
         total = len(row) * (diameter + gap) - gap
         x0 = int((width - total) / 2)
@@ -629,12 +719,26 @@ def round_keypad(parent, rows, callback, diameter=40, gap=6, width=780):
             x = x0 + col * (diameter + gap)
             y = row_index * line_h
             oval = canvas.create_oval(x, y, x + diameter, y + diameter,
-                                      fill=KEY_BUTTON_COLOR, outline="")
+                                      fill=fill, outline="")
             text = canvas.create_text(x + diameter / 2, y + diameter / 2, text=label,
-                                      fill="white", font=("DejaVu Sans", 13, "bold"))
-            for item in (oval, text):
-                canvas.tag_bind(item, "<Button-1>", lambda _e, l=label: callback(l))
+                                      fill=text_color, font=(TK_FONT, text_size, "bold"))
+
+            def on_press(_event, item=oval):
+                canvas.itemconfig(item, fill=TK_ACCENT_HI)
+
+            def on_release(_event, item=oval, value=label):
+                canvas.itemconfig(item, fill=fill)
+                callback(value)
+
+            for part in (oval, text):
+                canvas.tag_bind(part, "<ButtonPress-1>", on_press)
+                canvas.tag_bind(part, "<ButtonRelease-1>", on_release)
     return canvas
+
+
+def phone_keypad(parent, callback, diameter=72, gap=10):
+    return round_keypad(parent, PHONE_ROWS, callback, diameter=diameter, gap=gap,
+                        width=3 * diameter + 2 * gap + 20)
 
 
 def open_script_editor():
@@ -642,22 +746,21 @@ def open_script_editor():
         print("tkinter не установлен")
         return
 
-    def save_script():
-        commands = [line.strip() for line in text_area.get("1.0", tk.END).strip().split("\n")
-                    if line.strip()]
-        save_custom_commands(commands)
-        status_label.config(text="Сохранено!")
-        root.after(1500, lambda: status_label.config(text=""))
-        global custom_commands
-        custom_commands = load_custom_commands()
-
     root = tk.Tk()
-    root.title("Редактор команд ЧайОК")
-    root.geometry("790x470+5+5")
+    tk_prepare(root, "Команды ЧайОК", "790x470+5+5")
 
-    text_area = scrolledtext.ScrolledText(root, wrap=tk.WORD, height=8,
-                                          font=("DejaVu Sans Mono", 12))
-    text_area.pack(fill=tk.BOTH, expand=True, padx=8, pady=6)
+    header = tk.Frame(root, bg=TK_BG)
+    header.pack(fill=tk.X, padx=22, pady=(12, 4))
+    tk.Label(header, text="Команды", bg=TK_BG, fg=TK_TEXT,
+             font=(TK_FONT, 17, "bold")).pack(side=tk.LEFT)
+    tk.Label(header, text="  по одной в строке", bg=TK_BG, fg=TK_DIM,
+             font=(TK_FONT, 10)).pack(side=tk.LEFT, pady=(5, 0))
+
+    text_area = scrolledtext.ScrolledText(root, wrap=tk.WORD, height=6,
+                                          font=("DejaVu Sans Mono", 12),
+                                          bg=TK_CARD, fg=TK_TEXT, insertbackground=TK_TEXT,
+                                          relief="flat", bd=0, highlightthickness=0)
+    text_area.pack(fill=tk.BOTH, expand=True, padx=22, pady=4)
     commands = load_custom_commands()
     text_area.insert("1.0", "\n".join(commands) if commands else "включи свет\nвыключи свет")
 
@@ -665,7 +768,7 @@ def open_script_editor():
         text_area.insert(tk.INSERT, ch)
         text_area.see(tk.INSERT)
 
-    keyboard = tk.Frame(root)
+    keyboard = tk.Frame(root, bg=TK_BG)
     keyboard.pack(pady=2)
     state = {"layout": "ru"}
 
@@ -676,7 +779,7 @@ def open_script_editor():
         for child in keyboard.winfo_children():
             child.destroy()
         rows = [KEYBOARD_DIGITS] + [row.upper() for row in KEYBOARD_LAYOUTS[state["layout"]]]
-        round_keypad(keyboard, rows, press, diameter=40, gap=6)
+        round_keypad(keyboard, rows, press, diameter=38, gap=6)
 
     def toggle_layout():
         state["layout"] = "en" if state["layout"] == "ru" else "ru"
@@ -685,26 +788,31 @@ def open_script_editor():
 
     build_rows()
 
-    controls = tk.Frame(root)
-    controls.pack(fill=tk.X, padx=6, pady=4)
-    tk.Button(controls, text="Пробел", width=8, font=("DejaVu Sans", 10),
-              command=lambda: insert(" ")).pack(side=tk.LEFT, padx=2)
-    tk.Button(controls, text="⌫", width=3, font=("DejaVu Sans", 10),
-              command=lambda: text_area.delete("insert-1c")).pack(side=tk.LEFT, padx=2)
-    tk.Button(controls, text="⏎", width=3, font=("DejaVu Sans", 10),
-              command=lambda: insert("\n")).pack(side=tk.LEFT, padx=2)
-    tk.Button(controls, text="Очистить", width=8, font=("DejaVu Sans", 10),
-              command=lambda: text_area.delete("1.0", tk.END)).pack(side=tk.LEFT, padx=2)
-    switch_btn = tk.Button(controls, text="ENG", width=4, font=("DejaVu Sans", 10),
-                           command=toggle_layout)
+    controls = tk.Frame(root, bg=TK_BG)
+    controls.pack(fill=tk.X, padx=22, pady=4)
+    tk_button(controls, "Пробел", lambda: insert(" "), "ghost", 10).pack(side=tk.LEFT, padx=2)
+    tk_button(controls, "⌫", lambda: text_area.delete("insert-1c"), "ghost", 10).pack(
+        side=tk.LEFT, padx=2)
+    tk_button(controls, "⏎", lambda: insert("\n"), "ghost", 10).pack(side=tk.LEFT, padx=2)
+    tk_button(controls, "Очистить", lambda: text_area.delete("1.0", tk.END), "ghost", 10).pack(
+        side=tk.LEFT, padx=2)
+    switch_btn = tk_button(controls, "ENG", toggle_layout, "ghost", 10)
     switch_btn.pack(side=tk.LEFT, padx=2)
 
-    status_label = tk.Label(root, text="", font=("DejaVu Sans", 10))
-    status_label.pack(side=tk.LEFT, padx=8)
-    tk.Button(root, text="Закрыть", font=("DejaVu Sans", 10), bg="lightcoral",
-              command=root.destroy).pack(side=tk.RIGHT, padx=8)
-    tk.Button(root, text="Сохранить", font=("DejaVu Sans", 10), bg="lightgreen",
-              command=save_script).pack(side=tk.RIGHT, padx=4)
+    status_label = tk.Label(controls, text="", bg=TK_BG, fg=TK_OK, font=(TK_FONT, 10))
+    status_label.pack(side=tk.LEFT, padx=10)
+    tk_button(controls, "Закрыть", root.destroy, "danger", 10).pack(side=tk.RIGHT)
+    tk_button(controls, "Сохранить", lambda: save_script(), "ok", 10).pack(
+        side=tk.RIGHT, padx=6)
+
+    def save_script():
+        lines = [line.strip() for line in text_area.get("1.0", tk.END).strip().split("\n")
+                 if line.strip()]
+        save_custom_commands(lines)
+        status_label.config(text="Сохранено")
+        root.after(1500, lambda: status_label.config(text=""))
+        global custom_commands
+        custom_commands = load_custom_commands()
 
     root.mainloop()
 
@@ -715,30 +823,42 @@ def open_alarm_editor():
         return
 
     root = tk.Tk()
-    root.title("Будильник ЧайОК")
-    root.geometry("660x470+5+5")
+    tk_prepare(root, "Будильник ЧайОК", "780x470+5+5")
     current = alarm.load_alarm()
     hour_var = tk.StringVar(value=f"{int(current.get('hour', 7)):02d}")
     minute_var = tk.StringVar(value=f"{int(current.get('minute', 0)):02d}")
     level_var = tk.StringVar(value=current.get("level", "средний"))
     active = {"field": "hour"}
 
-    tk.Label(root, text="Настройка будильника",
-             font=("DejaVu Sans", 14, "bold")).pack(pady=6)
+    header = tk.Frame(root, bg=TK_BG)
+    header.pack(fill=tk.X, padx=22, pady=(14, 4))
+    tk.Label(header, text="Будильник", bg=TK_BG, fg=TK_TEXT,
+             font=(TK_FONT, 18, "bold")).pack(side=tk.LEFT)
+    tk_button(header, "Закрыть", root.destroy, "ghost", 10).pack(side=tk.RIGHT)
 
-    fields = tk.Frame(root)
-    fields.pack(pady=2)
-    hour_label = tk.Label(fields, text=hour_var.get(), font=("DejaVu Sans", 26, "bold"),
-                          width=3, fg="white")
-    hour_label.pack(side=tk.LEFT, padx=8)
-    tk.Label(fields, text=":", font=("DejaVu Sans", 26, "bold")).pack(side=tk.LEFT)
-    minute_label = tk.Label(fields, text=minute_var.get(), font=("DejaVu Sans", 26, "bold"),
-                            width=3, fg="white")
-    minute_label.pack(side=tk.LEFT, padx=8)
+    body = tk.Frame(root, bg=TK_BG)
+    body.pack(fill=tk.BOTH, expand=True, padx=22, pady=4)
+    left = tk.Frame(body, bg=TK_BG)
+    left.pack(side=tk.LEFT, fill=tk.Y)
+    right = tk.Frame(body, bg=TK_BG)
+    right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(24, 0))
+
+    time_card = tk.Frame(left, bg=TK_CARD)
+    time_card.pack(fill=tk.X)
+    inner = tk.Frame(time_card, bg=TK_CARD)
+    inner.pack(pady=10)
+    hour_label = tk.Label(inner, textvariable=hour_var, bg=TK_CARD, fg=TK_ACCENT,
+                          font=(TK_FONT, 38, "bold"), width=2)
+    hour_label.pack(side=tk.LEFT)
+    tk.Label(inner, text=":", bg=TK_CARD, fg=TK_DIM,
+             font=(TK_FONT, 32, "bold")).pack(side=tk.LEFT)
+    minute_label = tk.Label(inner, textvariable=minute_var, bg=TK_CARD, fg=TK_TEXT,
+                            font=(TK_FONT, 38, "bold"), width=2)
+    minute_label.pack(side=tk.LEFT)
 
     def paint_fields():
         for name, label in (("hour", hour_label), ("minute", minute_label)):
-            label.config(bg=KEY_BUTTON_COLOR if active["field"] == name else "#3a3a3a")
+            label.config(fg=TK_ACCENT if active["field"] == name else TK_TEXT)
 
     def focus_field(name):
         active["field"] = name
@@ -748,55 +868,81 @@ def open_alarm_editor():
     minute_label.bind("<Button-1>", lambda _e: focus_field("minute"))
     paint_fields()
 
-    levels = tk.Frame(root)
-    levels.pack(pady=6)
-    for lvl in ("мягкий", "средний", "жёсткий"):
-        tk.Radiobutton(levels, text=lvl.capitalize(), variable=level_var, value=lvl,
-                       font=("DejaVu Sans", 11)).pack(side=tk.LEFT, padx=6)
+    tk.Label(left, text="Громкость", bg=TK_BG, fg=TK_DIM,
+             font=(TK_FONT, 10)).pack(anchor="w", pady=(14, 4))
+    levels = tk.Frame(left, bg=TK_BG)
+    levels.pack(anchor="w")
+    level_buttons = {}
 
-    def press(label):
-        var = hour_var if active["field"] == "hour" else minute_var
-        digits = var.get()
-        if label == "←":
-            digits = digits[:-1]
-        else:
-            if digits == "00":
-                digits = ""
-            if len(digits) < 2:
-                digits += label
-        var.set(digits)
-        (hour_label if active["field"] == "hour" else minute_label).config(text=digits)
+    def paint_levels():
+        for value, button in level_buttons.items():
+            active_level = value == level_var.get()
+            button.config(bg=TK_ACCENT if active_level else TK_CARD,
+                          fg="#ffffff" if active_level else TK_TEXT)
 
-    round_keypad(root, ["12345", "67890", "←"], press, diameter=56, gap=10, width=640)
+    def set_level(value):
+        level_var.set(value)
+        paint_levels()
+
+    for level in ("мягкий", "средний", "жёсткий"):
+        button = tk_button(levels, level.capitalize(), lambda v=level: set_level(v),
+                           "ghost", 10)
+        button.config(padx=10, pady=6, width=8)
+        button.pack(side=tk.LEFT, padx=(0, 6))
+        level_buttons[level] = button
+    paint_levels()
+
+    status_label = tk.Label(left, text="", bg=TK_BG, fg=TK_DIM,
+                            font=(TK_FONT, 9), anchor="w", wraplength=300, justify="left")
+    status_label.pack(fill=tk.X, pady=(16, 0))
 
     def save_alarm_settings():
         try:
             hour, minute = int(hour_var.get() or 0), int(minute_var.get() or 0)
         except ValueError:
-            status_label.config(text="Нужны цифры")
+            status_label.config(text="Нужны цифры", fg=TK_WARN)
             return
         if not (0 <= hour <= 23 and 0 <= minute <= 59):
-            status_label.config(text="Некорректное время!")
+            status_label.config(text="Некорректное время", fg=TK_DANGER)
             return
+        hour_var.set(f"{hour:02d}")
+        minute_var.set(f"{minute:02d}")
         alarm.save_alarm(hour, minute, level_var.get(), enabled=True)
-        status_label.config(text=f"Будильник: {hour:02d}:{minute:02d}, {level_var.get()}")
-        root.after(2000, lambda: status_label.config(text=""))
+        status_label.config(text=f"Будильник: {hour:02d}:{minute:02d}, "
+                                 f"{level_var.get()}", fg=TK_OK)
 
     def disable_alarm():
-        a = alarm.load_alarm()
-        alarm.save_alarm(a["hour"], a["minute"], a.get("level", "средний"), enabled=False)
-        status_label.config(text="Будильник отключён")
+        data = alarm.load_alarm()
+        alarm.save_alarm(data["hour"], data["minute"], data.get("level", "средний"),
+                         enabled=False)
+        status_label.config(text="Будильник отключён", fg=TK_DIM)
 
-    btn_frame = tk.Frame(root)
-    btn_frame.pack(pady=8)
-    tk.Button(btn_frame, text="Сохранить", command=save_alarm_settings, bg="lightgreen",
-              font=("DejaVu Sans", 11), width=12).pack(side=tk.LEFT, padx=5)
-    tk.Button(btn_frame, text="Отключить", command=disable_alarm, bg="lightyellow",
-              font=("DejaVu Sans", 11), width=12).pack(side=tk.LEFT, padx=5)
-    tk.Button(btn_frame, text="Закрыть", command=root.destroy, bg="lightcoral",
-              font=("DejaVu Sans", 11), width=12).pack(side=tk.LEFT, padx=5)
-    status_label = tk.Label(root, text="", font=("DejaVu Sans", 10))
-    status_label.pack()
+    buttons = tk.Frame(left, bg=TK_BG)
+    buttons.pack(anchor="w", pady=(6, 0))
+    tk_button(buttons, "Сохранить", save_alarm_settings, "ok", 10).pack(side=tk.LEFT)
+    tk_button(buttons, "Отключить", disable_alarm, "ghost", 10).pack(side=tk.LEFT, padx=6)
+
+    tk.Label(right, text="Введите время", bg=TK_BG, fg=TK_DIM,
+             font=(TK_FONT, 10)).pack(anchor="w", pady=(0, 6))
+
+    def press(label):
+        if label == "OK":
+            save_alarm_settings()
+            return
+        var = hour_var if active["field"] == "hour" else minute_var
+        digits = var.get()
+        if label == "←":
+            digits = digits[:-1]
+        else:
+            if digits in ("00", "") or len(digits) >= 2:
+                digits = ""
+            digits += label
+        var.set(digits)
+        if active["field"] == "hour" and len(digits) == 2:
+            active["field"] = "minute"
+        paint_fields()
+
+    phone_keypad(right, press, diameter=70, gap=10)
     root.mainloop()
 
 
@@ -956,7 +1102,7 @@ def _run_player(cmd):
 
 
 def play_wav(path, level=None):
-    """Играет wav через PipeWire, при неудаче — через ALSA.
+    """РРіСЂР°РµС‚ wav через PipeWire, при неудаче — через ALSA.
 
     На всё время звука поднимается audio_guard.audio_playing: основной
     распознаватель в это время молчит, поэтому ЧайОК не слышит сам себя.
@@ -983,23 +1129,79 @@ def play_wav(path, level=None):
         audio_guard.audio_playing.clear()
 
 
+def play_effect(path, level=None):
+    """Короткий звук интерфейса в отдельном потоке, микрофон на это время молчит."""
+    if not path or not os.path.exists(path):
+        return
+    if not config.get("sound", "effects", default=True):
+        return
+
+    def run():
+        try:
+            play_wav(path, level)
+        except Exception as exc:
+            print(f"[звук] {os.path.basename(path)}: {exc}", file=sys.stderr)
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+_thinking_proc = None
+
+
+def start_thinking_sound():
+    """Тихий цикл «думаю», пока модель генерирует ответ."""
+    global _thinking_proc
+    if _thinking_proc is not None and _thinking_proc.poll() is None:
+        return
+    if not config.get("sound", "thinking", default=True):
+        return
+    if not os.path.exists(THINKING_SOUND):
+        return
+    try:
+        _thinking_proc = subprocess.Popen(
+            ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet",
+             "-loop", "0", "-volume", "40", THINKING_SOUND],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as exc:
+        print(f"[звук] думаю: {exc}", file=sys.stderr)
+
+
+def stop_thinking_sound():
+    global _thinking_proc
+    proc = _thinking_proc
+    _thinking_proc = None
+    if proc is None:
+        return
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=0.7)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
 # ========================================
 # ОЗВУЧКА
 # ========================================
 
 _speech_queue = queue.Queue()
+_play_queue = queue.Queue()
 
 
 def stop_speech():
     """Обрывает текущую озвучку и очищает очередь фраз."""
     global _speech_epoch, _play_proc
     _speech_epoch += 1
-    while True:
-        try:
-            _speech_queue.get_nowait()
-            _speech_queue.task_done()
-        except queue.Empty:
-            break
+    for pending in (_speech_queue, _play_queue):
+        while True:
+            try:
+                pending.get_nowait()
+                pending.task_done()
+            except queue.Empty:
+                break
     proc = _play_proc
     if proc is not None and proc.poll() is None:
         try:
@@ -1014,22 +1216,12 @@ def stop_speech():
     return True
 
 
-def _speech_worker():
-    while True:
-        text = _speech_queue.get()
-        try:
-            if text is None:
-                return
-            speak_piper_sync(text)
-        finally:
-            _speech_queue.task_done()
-
-
 def speak_piper(text):
-    """Ставит фразу в очередь — фразы не перемешиваются."""
+    """Ставит фразу в очередь — синтез идёт параллельно с воспроизведением."""
     if not text:
         return
-    _speech_queue.put(text)
+    stop_thinking_sound()
+    _speech_queue.put((_speech_epoch, text))
 
 
 def boot_status(text):
@@ -1078,18 +1270,50 @@ def speech_text(text):
     return text.strip()
 
 
-def speak_piper_sync(text):
+def phrase_cache_path(text):
+    return speech_cache.cache_path(PHRASES_DIR, text)
+
+
+def cache_phrase_file(text, source):
+    """Кладёт готовый wav в кэш фраз и подрезает его размер."""
+    try:
+        speech_cache.store(PHRASES_DIR, text, source, PHRASES_LIMIT)
+    except Exception as exc:
+        print(f"[кэш фраз] {exc}", file=sys.stderr)
+
+
+def play_cached_phrase(text):
+    path = phrase_cache_path(text)
+    if not os.path.exists(path):
+        return False
+    if radio_mod.player.active():
+        radio_mod.player.duck()
+    try:
+        play_wav(path)
+        esp_panel.clear(esp_panel.NODE_VOICE)
+    except Exception as exc:
+        print(f"[кэш фраз] воспроизведение: {exc}", file=sys.stderr)
+        return False
+    finally:
+        if radio_mod.player.active():
+            radio_mod.player.restore()
+    return True
+
+
+def _phrase_wav(text):
+    """Готовит wav для фразы: из кэша или синтезом. Возвращает путь или None."""
     text = speech_text(text)
     if not text:
-        return
-    epoch = _speech_epoch
+        return None
+    path = phrase_cache_path(text)
+    if os.path.exists(path):
+        return path
     if not os.path.exists(PIPER_PATH) or not os.path.exists(PIPER_MODEL):
         esp_panel.report(esp_panel.NODE_VOICE, esp_panel.STATE_NOT_FOUND)
-        return
-    temp_file = None
+        return None
+    handle, temp_file = tempfile.mkstemp(suffix=".wav")
+    os.close(handle)
     try:
-        fd, temp_file = tempfile.mkstemp(suffix=".wav")
-        os.close(fd)
         # текст уходит в stdin, а не в shell — кавычки и $() безопасны
         res = subprocess.run(
             [PIPER_PATH, "--model", PIPER_MODEL, "--output_file", temp_file,
@@ -1102,28 +1326,72 @@ def speak_piper_sync(text):
         if res.returncode != 0:
             print("piper:", res.stderr.decode("utf-8", "replace")[:300])
             esp_panel.report(esp_panel.NODE_VOICE, esp_panel.STATE_DEVICE)
-            return
-        if epoch != _speech_epoch:
-            return  # озвучку остановили, пока синтез шёл
-        # пока говорим — радио тише
-        if radio_mod.player.active():
-            radio_mod.player.duck()
-        play_wav(temp_file)
-        esp_panel.clear(esp_panel.NODE_VOICE)
-    except Exception as e:
-        print(f"Ошибка озвучки: {e}")
+            return None
+        cache_phrase_file(text, temp_file)
+        return path if os.path.exists(path) else None
+    except Exception as exc:
+        print(f"Ошибка синтеза: {exc}")
         esp_panel.report(esp_panel.NODE_VOICE, esp_panel.STATE_DEVICE)
+        return None
+    finally:
+        try:
+            os.unlink(temp_file)
+        except OSError:
+            pass
+
+
+def _play_file(path):
+    if radio_mod.player.active():
+        radio_mod.player.duck()
+    try:
+        play_wav(path)
+        esp_panel.clear(esp_panel.NODE_VOICE)
     finally:
         if radio_mod.player.active():
             radio_mod.player.restore()
-        if temp_file and os.path.exists(temp_file):
-            try:
-                os.unlink(temp_file)
-            except Exception:
-                pass
 
 
-threading.Thread(target=_speech_worker, daemon=True).start()
+def _synth_worker():
+    """Синтез идёт впереди воспроизведения: следующая фраза готова заранее."""
+    while True:
+        item = _speech_queue.get()
+        try:
+            if item is None:
+                _play_queue.put(None)
+                return
+            epoch, text = item
+            if epoch != _speech_epoch:
+                continue
+            path = _phrase_wav(text)
+            if path and epoch == _speech_epoch:
+                _play_queue.put((epoch, path))
+        finally:
+            _speech_queue.task_done()
+
+
+def _play_worker():
+    while True:
+        item = _play_queue.get()
+        try:
+            if item is None:
+                return
+            epoch, path = item
+            if epoch != _speech_epoch:
+                continue
+            _play_file(path)
+        finally:
+            _play_queue.task_done()
+
+
+threading.Thread(target=_synth_worker, daemon=True).start()
+threading.Thread(target=_play_worker, daemon=True).start()
+
+
+def speak_piper_sync(text):
+    """Синхронная озвучка — там, где порядок важнее паузы."""
+    path = _phrase_wav(text)
+    if path:
+        _play_file(path)
 
 # ========================================
 # LLM (потоковая генерация)
@@ -1280,6 +1548,11 @@ def warm_up_llm():
         esp_panel.report(esp_panel.NODE_LLM, esp_panel.STATE_NO_ANSWER)
 
 
+def _take_speech_chunk(buffer):
+    """Готовая к озвучке фраза и остаток буфера (логика в speech_split)."""
+    return speech_split.take_speech_chunk(buffer, SOFT_SPLIT_CHARS, SOFT_MIN_CHARS)
+
+
 def ask_llm_streaming(command, ui_ref):
     global is_generating, pending_followup
     is_generating = True
@@ -1312,14 +1585,13 @@ def ask_llm_streaming(command, ui_ref):
                     full_text += piece
                     sentence_buffer += piece
                     ui_ref.response = full_text.strip()
-                    # озвучиваем только законченное предложение: ждём точку,
-                    # вопрос или восклицание, после которых пробел или конец
+                    # озвучиваем готовые куски по ходу генерации: сначала
+                    # конец предложения, для длинных — ближайшая запятая
                     while True:
-                        match = re.search(r"[^.!?…]*[.!?…](?=\s|$)", sentence_buffer)
-                        if not match or len(match.group(0).strip()) < 5:
+                        chunk, sentence_buffer = _take_speech_chunk(sentence_buffer)
+                        if not chunk:
                             break
-                        speak_piper(match.group(0).strip())
-                        sentence_buffer = sentence_buffer[match.end():].lstrip()
+                        speak_piper(chunk)
                     # модель любит растекаться: после N предложений рвём поток
                     cut, enough = _cut_sentences(full_text)
                     if enough:
@@ -1490,15 +1762,104 @@ def _plural(value, one, few, many):
     return many
 
 
+def _timer_name(command):
+    """Имя таймера из фразы: «таймер на пасту 8 минут» → «пасту»."""
+    match = re.search(r"таймер\s+(?:на|для|про|под)?\s*(.+?)\s*\d", command)
+    if not match:
+        return ""
+    name = match.group(1).strip(" ,.-")
+    name = re.sub(r"^(на|для|про|под)\s+", "", name).strip()
+    if name in ("", "на", "через"):
+        return ""
+    return name[:24]
+
+
+def _timers_text():
+    items = timer_mod.list_timers()
+    if not items:
+        return "Таймеров нет"
+    parts = []
+    for item in items:
+        minutes, seconds = divmod(item["left"], 60)
+        if minutes >= 60:
+            hours, minutes = divmod(minutes, 60)
+            body = f"{hours}:{minutes:02d}:{seconds:02d}"
+        else:
+            body = f"{minutes:02d}:{seconds:02d}"
+        parts.append(f"{item['name'] or 'таймер'} — {body}")
+    return "Таймеры: " + ", ".join(parts)
+
+
+REMINDER_TRIGGERS = ("напомни", "напоминание", "напомнить")
+REMINDER_TIME_RE = re.compile(
+    r"(через\s+\d+\s*(?:минут\w*|час\w*|секунд\w*)"
+    r"|(?:завтра\s+)?в\s+\d{1,2}(?:[:.\s]\d{2})?)")
+
+
+def _reminder_seconds(command):
+    """Сколько секунд ждать: «через 10 минут» или «в 15:30»."""
+    low = command.lower()
+    match = re.search(r"через\s+(\d+)\s*(минут|час|секунд)", low)
+    if match:
+        value = int(match.group(1))
+        unit = (3600 if match.group(2).startswith("час")
+                else 1 if match.group(2).startswith("секунд") else 60)
+        return value * unit
+    match = re.search(r"(завтра\s+)?в\s+(\d{1,2})(?:[:.\s](\d{2}))?", low)
+    if not match:
+        return None
+    hour = int(match.group(2))
+    minute = int(match.group(3) or 0)
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    now = datetime.datetime.now()
+    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if match.group(1) or target <= now:
+        target += datetime.timedelta(days=1)
+    return max(1, int((target - now).total_seconds()))
+
+
+def _reminder_text(command):
+    text = REMINDER_TIME_RE.sub(" ", command, count=1)
+    text = re.sub(r"^(напомни(?:ть)?|напоминание)\s*", "", text)
+    return re.sub(r"\s+", " ", text).strip(" ,.-")
+
+
+def handle_reminder_command(command):
+    if not any(word in command for word in REMINDER_TRIGGERS + ("напоминания", "напоминаний")):
+        return None
+    if command in ("напоминания", "какие напоминания", "список напоминаний"):
+        return reminders.describe()
+    if any(word in command for word in ("отмени", "убери", "выключи", "очисти")):
+        return "Напоминания убраны" if reminders.cancel() else "Напоминаний нет"
+    seconds = _reminder_seconds(command)
+    if seconds is None:
+        return ("Скажи, когда: «напомни через 10 минут …» "
+                "или «напомни в 15:30 …»")
+    text = _reminder_text(command)
+    if not text:
+        return "Что напомнить?"
+    reminders.add(text, seconds)
+    return f"Напомню: {text}"
+
+
 def handle_timer_command(command):
-    if "таймер" not in command and "напомни" not in command and "напоминание" not in command:
+    if ("таймер" not in command and "напомни" not in command
+            and "напоминание" not in command):
         return None
 
-    if any(word in command for word in ("выключи", "отмени", "стоп", "хватит", "убери")):
-        return timer_mod.stop()
+    if command in ("таймеры", "какие таймеры", "список таймеров", "что с таймерами"):
+        return _timers_text()
 
     if "сколько" in command or "осталось" in command:
-        return timer_mod.describe() or "Таймер не запущен"
+        return _timers_text() if timer_mod.list_timers() else "Таймер не запущен"
+
+    name = _timer_name(command)
+
+    if any(word in command for word in ("выключи", "отмени", "стоп", "хватит", "убери")):
+        if name and timer_mod.cancel(name=name):
+            return f"Убрал таймер «{name}»"
+        return timer_mod.stop()
 
     numbers = re.findall(r"\d+", command)
     if not numbers:
@@ -1516,7 +1877,9 @@ def handle_timer_command(command):
     if seconds <= 0 or seconds > 24 * 3600:
         return "Такой таймер не поставлю"
 
-    timer_mod.start(seconds, command)
+    timer_mod.start(seconds, command, name=name)
+    if name:
+        return f"Таймер «{name}» на {value} {word}"
     return f"Таймер на {value} {word}"
 
 
@@ -1549,6 +1912,10 @@ def process_command(command):
 
     if timer_mod.is_ringing() and command in ("стоп", "хватит", "замолчи", "выключи"):
         return timer_mod.stop(), None
+
+    reminder_response = handle_reminder_command(command)
+    if reminder_response:
+        return reminder_response, None
 
     timer_response = handle_timer_command(command)
     if timer_response:
@@ -1635,6 +2002,8 @@ class VoiceEngine:
         self.command_text = ""
         self.state = "waiting"
         self.last_text_time = 0
+        self._partial_text = ""
+        self._partial_since = 0.0
         self.process = None
         self._muted = False
         self._mic_error = False
@@ -1758,8 +2127,11 @@ class VoiceEngine:
         global followup_until
         self.state = "listening"
         self.wake_detected = True
+        play_effect(ACTIVATION_SOUND, level=0.5)
         self.command_text = ""
         self.last_text_time = time.time()
+        self._partial_text = ""
+        self._partial_since = 0.0
         followup_until = 0.0
         # пока ждём команду, радио приглушается
         if radio_mod.player.active():
@@ -1828,8 +2200,11 @@ class VoiceEngine:
                     self._muted = True
                     self.recognizer.Reset()
                     self.command_text = ""
-                    self.state = "waiting"
-                    self.wake_detected = False
+                    # сигнал активации глушит микрофон на секунду — уже начатое
+                    # слушание не отменяем, иначе экран навсегда остаётся Ready
+                    if self.state != "listening":
+                        self.state = "waiting"
+                        self.wake_detected = False
                 continue
             if self._muted:
                 self._muted = False
@@ -1869,6 +2244,15 @@ class VoiceEngine:
                         self._start_listening()
                     elif self.state == "listening":
                         self.last_text_time = time.time()
+                        if pt != self._partial_text:
+                            self._partial_text = pt
+                            self._partial_since = time.time()
+                        elif (EARLY_ENDPOINT > 0 and self._partial_since
+                              and time.time() - self._partial_since >= EARLY_ENDPOINT
+                              and (len(pt.split()) >= EARLY_ENDPOINT_MIN_WORDS
+                                   or len(pt) >= 10)):
+                            # текст не меняется — человек договорил, не ждём 2,5 с
+                            self.state = "processing"
 
             if self.state == "listening" and time.time() - self.last_text_time > COMMAND_SILENCE:
                 self.state = "processing"
@@ -1879,6 +2263,8 @@ class VoiceEngine:
             cmd = self.command_text.strip().lower()
             self.command_text = ""
             self.state = "waiting"
+            self._partial_text = ""
+            self._partial_since = 0.0
             for word in WAKE_WORDS:
                 cmd = cmd.replace(word, "").strip()
             if radio_mod.player.active():
@@ -1939,14 +2325,29 @@ def wrap_text(text, font, max_width):
     return lines
 
 
-SCREEN_BACKGROUNDS = {"main": 0, "radio": 120, "idle": 165}
+SCREEN_BACKGROUNDS = {"main": 0, "radio": 95, "idle": 130}
 SCREEN_BRIGHTNESS = {"main": 34}
+CARD_BACKDROP_CACHE = {}
 # (zoom, anchor_y): 1.55 и низ картинки поднимают волну над карточкой со станцией
 SCREEN_CROP = {"radio": (1.55, 1.0)}
 
 
+WALLPAPER_DIR = os.path.join(PROJECT_DIR, "wallpapers")
+
+CUSTOM_WALLPAPERS = {
+    "main": ("main", "wallpaper_main"),
+    "radio": ("radio", "wallpaper_radio"),
+    "idle": ("idle", "wallpaper_idle"),
+}
+
+
 def screen_background(kind):
-    """Фон под экран: bg_<kind>_<season> → bg_<kind> → bg_<season>."""
+    """Своя обои из настроек → bg_<kind>_<season> → bg_<kind> → bg_<season>."""
+    _stem, key = CUSTOM_WALLPAPERS.get(kind, (kind, None))
+    custom = wallpapers_mod.custom_wallpaper(config.get("screen", default={}) or {},
+                                             WALLPAPER_DIR, key)
+    if custom:
+        return custom
     month = datetime.date.today().month
     if month in (3, 4, 5):
         season = "spring"
@@ -1976,6 +2377,34 @@ def load_cover(path, size, zoom=1.0, anchor_y=0.5):
     # anchor_y: 0 — верх картинки, 1 — низ; так волну радио можно поднять выше
     return image.subsurface(((width - dst_w) // 2, int((height - dst_h) * anchor_y),
                              dst_w, dst_h)).copy()
+
+
+def card_backdrop(rect, path, alpha):
+    """Картинка-подложка под текстом ответа, обрезанная по скруглённым углам."""
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return None
+    key = (path, mtime, rect.width, rect.height, alpha)
+    cached = CARD_BACKDROP_CACHE.get(key)
+    if cached is not None:
+        return cached if cached.get_width() else None
+    try:
+        image = load_cover(path, (rect.width, rect.height)).convert_alpha()
+    except Exception as e:
+        print(f"[экран] подложка {os.path.basename(path)}: {e}", file=sys.stderr)
+        CARD_BACKDROP_CACHE.clear()
+        CARD_BACKDROP_CACHE[key] = pygame.Surface((0, 0), pygame.SRCALPHA)
+        return None
+    mask = pygame.Surface((rect.width, rect.height), pygame.SRCALPHA)
+    draw_rounded_rect(mask, (255, 255, 255, 255),
+                      pygame.Rect(0, 0, rect.width, rect.height), radius=8)
+    image.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+    image.set_alpha(alpha)
+    if len(CARD_BACKDROP_CACHE) > 8:
+        CARD_BACKDROP_CACHE.clear()
+    CARD_BACKDROP_CACHE[key] = image
+    return image
 
 
 class ChayOKUI:
@@ -2014,7 +2443,11 @@ class ChayOKUI:
         """Кладёт затемнённый фон экрана. Готовый кадр кэшируется."""
         alpha = SCREEN_BACKGROUNDS.get(kind, 150)
         path = screen_background(kind)
-        key = (path, alpha)
+        try:
+            mtime = os.path.getmtime(path) if path else 0
+        except OSError:
+            mtime = 0
+        key = (path, mtime, alpha)
         background = self._bg_cache.get(key)
         if background is None:
             background = False
@@ -2114,7 +2547,7 @@ class ChayOKUI:
 
     def show_alarm(self, level, label):
         self.alarm_active = True
-        self.status = f"БУДИЛЬНИК: {label}"
+        self.status = f"Р‘РЈР”РР›Р¬РќРРљ: {label}"
         self.response = "Нажми СТОП"
         self.subtext = "Повтор каждые 5 минут"
         self.show_buttons = False
@@ -2149,7 +2582,7 @@ class ChayOKUI:
 
     def _draw_stop_screen(self, status_text):
         screen.fill(COLORS["bg"])
-        screen.blit(font_title.render("[ ChayOK ]", True, COLORS["primary"]), (30, 20))
+        screen.blit(font_title.render("ChayOK", True, COLORS["primary"]), (30, 20))
         screen.blit(font_status.render(status_text, True, COLORS["error"]), (30, 110))
         sub = font_small.render("Скажи «стоп» или нажми кнопку", True, COLORS["text_dim"])
         screen.blit(sub, (30, 160))
@@ -2179,6 +2612,7 @@ class ChayOKUI:
             "calib": pygame.Rect(40, 200, 250, 44),
             "alarm": pygame.Rect(40, 310, 200, 44),
             "script": pygame.Rect(260, 310, 200, 44),
+            "debug": pygame.Rect(40, 374, 510, 44),
             "reset": pygame.Rect(480, 310, 280, 44),
         }
 
@@ -2327,13 +2761,13 @@ class ChayOKUI:
                     pygame.Rect(bar.x + 2, bar.y + 2, int((bar.width - 4) * fill), bar.height - 4),
                     radius=6)
             got = len(getattr(self.voice, "calib_captures", [])) if self.voice else 0
-            live = (getattr(self.voice, "calib_live_text", "") if self.voice else "").strip()[:40]
+            live = (getattr(self.voice, "calib_live_text", "") if self.voice else "").strip()
             hint = f"Слышу: {live or '…'} · вариантов {got}"
             if elapsed >= 5 or got >= 3:
                 self._finish_calibration()
                 hint = self.calib_result
         else:
-            hint = self.calib_result or "Нажмите кнопку и скажите любое слово — сохраню алиас «ЧайОК»"
+            hint = self.calib_result or "Нажмите и скажите слово — сохраню алиас"
         screen.blit(font_small.render(hint, True, COLORS["text"]), (310, 250))
 
         screen.blit(font_small.render("БЫСТРЫЕ КОМАНДЫ", True, COLORS["text_dim"]), (40, 288))
@@ -2341,13 +2775,16 @@ class ChayOKUI:
         self._settings_button(rects["script"], "Команды")
         self._settings_button(rects["reset"], "Вернуть как было")
 
+        screen.blit(font_small.render("ЭКРАН", True, COLORS["text_dim"]), (40, 358))
+        debug_on = bool(config.get("screen", "debug_line", default=True))
+        self._settings_button(rects["debug"],
+                              "Отладка: ВКЛ" if debug_on else "Отладка: ВЫКЛ",
+                              active=debug_on)
+
         if self.settings_message:
-            lines = wrap_text(self.settings_message, font_small, SCREEN_WIDTH - 80)[:2]
-            for index, line in enumerate(lines):
-                screen.blit(font_small.render(line, True, COLORS["salad"]),
-                            (40, 372 + index * 22))
+            screen.blit(font_small.render(self.settings_message, True, COLORS["salad"]), (40, 424))
         hint = "«ЧайОК, стоп» — прервать озвучку · «повтори» · «отмена»"
-        screen.blit(font_tiny.render(hint, True, COLORS["text_dim"]), (40, 446))
+        screen.blit(font_tiny.render(hint, True, COLORS["text_dim"]), (40, 452))
 
     def _handle_settings_click(self, pos):
         rects = self._settings_rects()
@@ -2373,6 +2810,19 @@ class ChayOKUI:
         if rects["script"].collidepoint(pos):
             self.close_settings()
             threading.Thread(target=open_script_editor, daemon=True).start()
+            return True
+        if rects["debug"].collidepoint(pos):
+            cfg = config.as_dict()
+            screen_cfg = cfg.setdefault("screen", {})
+            screen_cfg["debug_line"] = not bool(screen_cfg.get("debug_line", True))
+            try:
+                config.save(cfg)
+            except Exception as exc:
+                print(f"[settings] {exc}", file=sys.stderr)
+            self.settings_message = ("Отладка включена" if screen_cfg["debug_line"]
+                                     else "Отладка выключена")
+            self.touch()
+            self.update_display()
             return True
         if rects["reset"].collidepoint(pos):
             self._reset_settings()
@@ -2553,7 +3003,7 @@ class ChayOKUI:
         rendered_date = font_tiny.render(date_text, True, COLORS["text_dim"])
         screen.blit(rendered_date, (SCREEN_WIDTH - 30 - rendered_date.get_width(), 54))
 
-        screen.blit(font_title.render("[ ChayOK ]", True, COLORS["primary"]), (30, 12))
+        screen.blit(font_title.render("ChayOK", True, COLORS["primary"]), (30, 12))
         if "Ready" in self.status:
             status_col = COLORS["salad"]
         elif "Thinking" in self.status or "Generating" in self.status:
@@ -2583,9 +3033,12 @@ class ChayOKUI:
         timer_text = timer_mod.describe()
         if timer_text:
             info_parts.insert(0, timer_text)
-        screen.blit(font_tiny.render(" · ".join(info_parts), True, COLORS["text_dim"]), (30, 128))
-        web_label = font_tiny.render(f"веб-панель · {get_web_address()}", True, COLORS["text_dim"])
-        screen.blit(web_label, (SCREEN_WIDTH - 30 - web_label.get_width(), 128))
+        if config.get("screen", "debug_line", default=True):
+            screen.blit(font_tiny.render(" · ".join(info_parts), True, COLORS["text_dim"]),
+                        (30, 128))
+            web_label = font_tiny.render(f"веб-панель · {get_web_address()}",
+                                         True, COLORS["text_dim"])
+            screen.blit(web_label, (SCREEN_WIDTH - 30 - web_label.get_width(), 128))
 
         card_w = SCREEN_WIDTH - 60
         if self.weather_data and "Ошибка" not in self.weather_data:
@@ -2594,6 +3047,18 @@ class ChayOKUI:
         if full_text:
             card = pygame.Rect(30, 150, card_w, 198)
             self._card(card, COLORS["border"])
+            backdrop_name = str(config.get("screen", "answer_image", default="") or "")
+            backdrop_alpha = int(config.get("screen", "answer_alpha", default=90))
+            if backdrop_name and backdrop_alpha > 0:
+                if os.path.isabs(backdrop_name):
+                    backdrop_path = backdrop_name
+                elif os.path.exists(os.path.join(WALLPAPER_DIR, backdrop_name)):
+                    backdrop_path = os.path.join(WALLPAPER_DIR, backdrop_name)
+                else:
+                    backdrop_path = os.path.join(PROJECT_DIR, backdrop_name)
+                backdrop = card_backdrop(card, backdrop_path, min(255, backdrop_alpha))
+                if backdrop is not None:
+                    screen.blit(backdrop, (card.x, card.y))
             lines = wrap_text(visible_text, font_text, card_w - 40)
             y = 168
             max_lines = (card.height - 36) // 30
@@ -2828,6 +3293,7 @@ def main():
     boot_status("Запускаю интерфейс")
     os.makedirs(PROJECT_DIR, exist_ok=True)
     os.makedirs(os.path.join(PROJECT_DIR, "sounds"), exist_ok=True)
+    os.makedirs(PHRASES_DIR, exist_ok=True)
     custom_commands = load_custom_commands()
     if not os.path.exists(commands_path()):
         save_custom_commands(["включи свет", "выключи свет"])
@@ -2852,12 +3318,24 @@ def main():
     ui.update_display()
     threading.Thread(target=alarm.alarm_checker, args=(alarm_ui_callback,), daemon=True).start()
 
-    voice = VoiceEngine(VOSK_MODEL_PATH)
-    ui.voice = voice
-    print("Микрофон готов")
-    boot_status("Готов к работе")
-    ui.update_status("Ready", "Скажи 'ЧайОК' или нажми кнопку")
-    esp_panel.report(esp_panel.NODE_APP, esp_panel.STATE_OK)
+    voice_holder = {}
+
+    def _load_voice():
+        try:
+            engine = VoiceEngine(VOSK_MODEL_PATH)
+        except Exception as exc:
+            print(f"Микрофон не запустился: {exc}", file=sys.stderr)
+            voice_holder["error"] = "Микрофон недоступен"
+            return
+        voice_holder["engine"] = engine
+        ui.voice = engine
+        print("Микрофон готов")
+        boot_status("Готов к работе")
+        voice_holder["ready"] = True
+        esp_panel.report(esp_panel.NODE_APP, esp_panel.STATE_OK)
+
+    ui.update_status("Запускаю…", "Загружаю распознавание речи")
+    threading.Thread(target=_load_voice, daemon=True).start()
     threading.Thread(target=warm_up_llm, daemon=True).start()
 
     running = True
@@ -2871,10 +3349,27 @@ def main():
                 elif event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
                     running = False
 
+            if voice_holder.pop("ready", False):
+                ui.update_status("Ready", "Скажи 'ЧайОК' или нажми кнопку")
+            voice_error = voice_holder.pop("error", None)
+            if voice_error:
+                ui.update_status("Ready", voice_error)
+
+            if is_generating:
+                start_thinking_sound()
+            else:
+                stop_thinking_sound()
+
             if alarm_pending is not None:
                 level, label = alarm_pending
                 alarm_pending = None
                 ui.show_alarm(level, label)
+
+            for reminder in reminders.take_due():
+                message = f"Напоминание: {reminder['text']}"
+                ui.response = message
+                ui.touch()
+                speak_piper(message)
 
             if timer_mod.is_ringing():
                 ui.show_timer()
@@ -2895,10 +3390,11 @@ def main():
                 ui.subtext = "Скажи 'ЧайОК' или нажми кнопку"
 
             if not ui.alarm_active:
-                command = voice.get_command()
+                engine = voice_holder.get("engine")
+                command = engine.get_command() if engine else None
                 if command:
                     ui.execute_command(command)
-                elif not ui.timer_active and voice.is_wake_detected():
+                elif engine and not ui.timer_active and engine.is_wake_detected():
                     ui.update_status("Listening...", "Говорите...")
 
             if not ui.alarm_active and not ui.timer_active:
@@ -2907,7 +3403,10 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
-        voice.close()
+        stop_thinking_sound()
+        engine = voice_holder.get("engine")
+        if engine:
+            engine.close()
         try:
             radio_mod.player.stop()
         except Exception:
