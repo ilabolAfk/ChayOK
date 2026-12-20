@@ -11,7 +11,10 @@ import threading
 import time
 import uuid
 
-import requests
+try:
+    import requests
+except ImportError:  # в CI и на машинах без requests модуль всё равно импортируется
+    requests = None
 
 # Российский корень НУЦ Минцифры: без него Python не доверяет сертификату Сбера.
 GIGACHAT_CA = "/home/pi/ChayOK/certs/russian_trusted_bundle.pem"
