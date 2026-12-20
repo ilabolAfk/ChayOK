@@ -24,3 +24,14 @@ notify.json
 config.json
 alarm.json
 volume.json
+
+# локальные данные и резервные копии
+secrets/
+phrases/
+reminders.json
+bench/
+vosk-model*/
+*.mp3
+*.bak*
+wallpapers/*
+!wallpapers/main_green.jpg

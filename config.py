@@ -1,7 +1,7 @@
-﻿"""Р•РґРёРЅС‹Р№ РєРѕРЅС„РёРі Р§Р°Р№РћРљ: config.json РїРѕРІРµСЂС… Р·РЅР°С‡РµРЅРёР№ РїРѕ СѓРјРѕР»С‡Р°РЅРёСЋ.
+"""Единый конфиг ЧайОК: config.json поверх значений по умолчанию.
 
-Р’СЃС‘, С‡С‚Рѕ СЂР°РЅСЊС€Рµ Р±С‹Р»Рѕ Р·Р°С€РёС‚Рѕ РІ main.py (РіРѕР»РѕСЃ, РјРѕРґРµР»СЊ LLM, РїРѕРіРѕРґР°, РїРѕСЂРѕРі С‚РёС€РёРЅС‹,
-РІРµР±-РїР°РЅРµР»СЊ), С‡РёС‚Р°РµС‚СЃСЏ РѕС‚СЃСЋРґР°. Р¤Р°Р№Р» РїСЂР°РІРёС‚СЃСЏ РёР· РІРµР±-РїР°РЅРµР»Рё.
+Всё, что раньше было зашито в main.py (голос, модель LLM, погода, порог тишины,
+веб-панель), читается отсюда. Файл правится из веб-панели.
 """
 
 import copy
@@ -22,24 +22,50 @@ DEFAULT = {
     },
     "llm": {
         "system_prompt": (
-            "РўС‹ вЂ” Р§Р°Р№РћРљ. РћС‚РІРµС‡Р°Р№ РїРѕ-СЂСѓСЃСЃРєРё, РѕРґРЅРѕ-РґРІР° РїСЂРµРґР»РѕР¶РµРЅРёСЏ, Р±РµР· СЃРїРёСЃРєРѕРІ. "
-            "Р”Р°С‚С‹ РЅР°Р·С‹РІР°Р№ СЃР»РѕРІР°РјРё."
+            "Ты — ЧайОК. Отвечай по-русски, одно-два предложения, без списков. "
+            "Даты называй словами."
         ),
         "history_limit": 1,
         "timeout_connect": 5,
         "timeout_read": 180,
+        "backend": "auto",
         "providers": [
             {
+                "id": "local",
                 "kind": "completion",
                 "url": "http://127.0.0.1:8080/completion",
                 "name": "Bonsai (Pi, llama.cpp)",
                 "max_tokens": 45,
             },
             {
+                "id": "gigachat",
+                "kind": "gigachat",
+                "url": "https://api.giga.chat/v1/chat/completions",
+                "oauth_url": "https://ngw.devices.sberbank.ru:9443/api/v2/oauth",
+                "scope": "GIGACHAT_API_PERS",
+                "model": "GigaChat-2",
+                "name": "GigaChat (������, ��)",
+                "max_tokens": 120,
+                "api_key_file": "secrets/gigachat.txt",
+                "ca_cert": "/home/pi/ChayOK/certs/russian_trusted_bundle.pem",
+                "enabled": False,
+            },
+            {
+                "id": "vercel",
+                "kind": "openai",
+                "url": "https://ai-gateway.vercel.sh/v1/chat/completions",
+                "model": "google/gemini-2.5-flash-lite",
+                "name": "Vercel AI Gateway",
+                "max_tokens": 120,
+                "api_key_file": "secrets/vercel.txt",
+                "enabled": False,
+            },
+            {
+                "id": "ollama",
                 "kind": "ollama",
                 "url": "http://192.168.1.108:11434/api/chat",
                 "model": "qwen2.5:7b-instruct",
-                "name": "РЎРµСЂРІРµСЂ (РџРљ)",
+                "name": "������ (��)",
                 "max_tokens": 220,
             },
         ],
@@ -56,12 +82,12 @@ DEFAULT = {
         "noise_gate": 200,
     },
     "voice_input": {
-        "wake_words": ["С‡Р°Р№РѕРє", "С‡Р°РµРє", "С‡Р°С‘Рє", "С‡Р°Р№ РѕРє"],
+        "wake_words": ["чайок", "чаек", "чаёк", "чай ок"],
         "command_silence": 2.5,
         "followup_seconds": 5,
     },
     "weather": {
-        "city": "РњРѕСЃРєРІР°",
+        "city": "Москва",
         "latitude": 55.7558,
         "longitude": 37.6173,
         "timezone": "Europe/Moscow",
@@ -73,6 +99,7 @@ DEFAULT = {
         "width": 800,
         "height": 480,
         "idle_after": 30,
+        "holiday": "auto",
     },
     "esp": {
         "enabled": True,
@@ -109,7 +136,7 @@ def _merge(base, overrides):
 
 
 def load():
-    """Р§РёС‚Р°РµС‚ config.json; РѕС‚СЃСѓС‚СЃС‚РІСѓСЋС‰РёРµ РєР»СЋС‡Рё Р±РµСЂСѓС‚СЃСЏ РёР· DEFAULT."""
+    """Читает config.json; отсутствующие ключи берутся из DEFAULT."""
     global _cache, LOAD_ERROR
     data = {}
     try:
@@ -142,9 +169,9 @@ def get(*keys, default=None):
 
 
 def save(new_values):
-    """РЎРѕС…СЂР°РЅСЏРµС‚ РєРѕРЅС„РёРі (РїРѕР»РЅР°СЏ Р·Р°РјРµРЅР°), РІРѕР·РІСЂР°С‰Р°РµС‚ РёС‚РѕРіРѕРІС‹Рµ Р·РЅР°С‡РµРЅРёСЏ."""
+    """Сохраняет конфиг (полная замена), возвращает итоговые значения."""
     if not isinstance(new_values, dict):
-        raise ValueError("РєРѕРЅС„РёРі РґРѕР»Р¶РµРЅ Р±С‹С‚СЊ РѕР±СЉРµРєС‚РѕРј JSON")
+        raise ValueError("конфиг должен быть объектом JSON")
     merged = _merge(DEFAULT, new_values)
     tmp = CONFIG_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:

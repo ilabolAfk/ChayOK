@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """
 ЧайОК — версия 2 (Pi 4, Bonsai 1.7B через llama.cpp)
 Потоковая генерация, озвучка по предложениям, анекдоты и радио
@@ -11,6 +11,7 @@ import json
 import math
 import os
 import queue
+import random
 import re
 import signal
 import socket
@@ -56,6 +57,7 @@ import esp_panel
 import speech_cache
 import speech_split
 import wallpapers as wallpapers_mod
+import llm_providers
 
 # ========================================
 # НАСТРОЙКИ (читаются из config.json)
@@ -111,12 +113,16 @@ PHRASES_DIR = os.path.join(PROJECT_DIR, "phrases")
 PHRASES_LIMIT = 600
 
 # --- LLM: список провайдеров по порядку, первый доступный и отвечает ---
-LLM_PROVIDERS = config.get("llm", "providers", default=[{
-    "kind": "completion",
-    "url": "http://127.0.0.1:8080/completion",
-    "name": "Bonsai (Pi, llama.cpp)",
-    "max_tokens": 160,
-}])
+LLM_BACKEND = str(config.get("llm", "backend", default="") or "").strip()
+LLM_PROVIDERS = llm_providers.order_providers(
+    config.get("llm", "providers", default=[{
+        "id": "local",
+        "kind": "completion",
+        "url": "http://127.0.0.1:8080/completion",
+        "name": "Bonsai (Pi, llama.cpp)",
+        "max_tokens": 160,
+    }]),
+    LLM_BACKEND)
 LLM_TIMEOUT = (int(config.get("llm", "timeout_connect", default=5)),
                int(config.get("llm", "timeout_read", default=180)))
 LLM_SYSTEM_PROMPT = config.get("llm", "system_prompt", default="Ты — ЧайОК.")
@@ -446,27 +452,137 @@ def draw_radio_waves(surface, rect, phase, energy=None):
 
 HOLIDAY_COLORS = ((255, 92, 92), (255, 200, 80), (120, 255, 160),
                   (110, 190, 255), (225, 140, 255))
+HOLIDAY_ORNAMENTS = ((232, 44, 54), (255, 204, 72), (70, 140, 255),
+                     (245, 245, 250), (60, 200, 160))
 
 
 def holiday_mode(now=None):
-    """Гирлянда с 1 декабря по 5 января. CHAYOK_HOLIDAY=1 включает принудительно."""
+    """Новогоднее оформление: с 1 декабря по 5 января.
+
+    screen.holiday: "auto" (по календарю), "on" (всегда), "off" (выключено).
+    Переменная окружения CHAYOK_HOLIDAY=1 включает принудительно.
+    """
     if os.environ.get("CHAYOK_HOLIDAY") == "1":
         return True
+    setting = str(config.get("screen", "holiday", default="auto") or "auto").strip().lower()
+    if setting == "on":
+        return True
+    if setting == "off":
+        return False
     now = now or datetime.datetime.now()
     return now.month == 12 or (now.month == 1 and now.day <= 5)
 
 
+def _wire_y(x):
+    """Высота провода гирлянды в точке x (три провисания по ширине экрана)."""
+    t = x / float(SCREEN_WIDTH)
+    return 12.0 + 10.0 * math.sin(t * math.pi * 3.0) + 2.0 * math.sin(t * math.pi * 7.0)
+
+
+def _holiday_garland_geometry():
+    """Постоянная геометрия гирлянды: провод, лампочки и шары на нитях.
+
+    Считается один раз: на каждый кадр остаётся только рисование.
+    """
+    global _GARLAND_CACHE
+    if _GARLAND_CACHE is not None:
+        return _GARLAND_CACHE
+    points = [(x, int(round(_wire_y(x)))) for x in range(0, SCREEN_WIDTH + 1, 8)]
+    lamps = []
+    for index, x in enumerate(range(14, SCREEN_WIDTH - 8, 26)):
+        lamps.append((x, int(round(_wire_y(x))), index % len(HOLIDAY_COLORS), index * 0.9))
+    balls = []
+    ball_specs = ((64, 11, 30), (300, 13, 38), (470, 10, 28), (610, 12, 36), (742, 11, 30))
+    for index, (x, radius, string_len) in enumerate(ball_specs):
+        color = HOLIDAY_ORNAMENTS[index % len(HOLIDAY_ORNAMENTS)]
+        balls.append((x, int(round(_wire_y(x))), radius, string_len, color, index * 0.7))
+    _GARLAND_CACHE = (points, lamps, balls)
+    return _GARLAND_CACHE
+
+
+_GARLAND_CACHE = None
+_SNOW_CACHE = None
+_SNOW_LAYER = None
+
+
+def draw_garland_lights(surface, seconds):
+    """Провод и мигающие лампочки по верхнему краю."""
+    points, lamps, _balls = _holiday_garland_geometry()
+    pygame.draw.lines(surface, (8, 10, 12), False, points, 4)
+    pygame.draw.lines(surface, (30, 36, 40), False, points, 2)
+    for x, y, color_idx, phase in lamps:
+        color = HOLIDAY_COLORS[color_idx]
+        twinkle = 0.5 + 0.5 * math.sin(seconds * 2.2 + phase)
+        core = tuple(int(c * (0.35 + 0.65 * twinkle)) for c in color)
+        glow = tuple(int(c * (0.14 + 0.26 * twinkle)) for c in color)
+        pygame.draw.circle(surface, glow, (x, y), 6)
+        pygame.draw.circle(surface, core, (x, y), 3)
+        pygame.draw.circle(surface, (255, 255, 255), (x, y), 1)
+
+
+def _draw_ornament(surface, center, radius, color):
+    x, y = center
+    pygame.draw.circle(surface, (10, 12, 16), (x, y + 2), radius + 3)
+    pygame.draw.circle(surface, tuple(int(c * 0.5) for c in color), (x, y), radius)
+    pygame.draw.circle(surface, color, (x - 1, y - 1), radius - 1)
+    pygame.draw.ellipse(surface, tuple(min(255, int(c + 80)) for c in color),
+                        (x - radius * 0.6, y - radius * 0.75, radius * 0.9, radius * 0.5))
+    pygame.draw.circle(surface, (255, 255, 255),
+                       (x - int(radius * 0.35), y - int(radius * 0.42)),
+                       max(1, int(radius * 0.16)))
+
+
+def draw_garland_ornaments(surface, seconds):
+    """Новогодние шары на нитях под проводом: блик, тень и лёгкое покачивание."""
+    _points, _lamps, balls = _holiday_garland_geometry()
+    for x, wire_y, radius, string_len, color, phase in balls:
+        swing = 2.0 * math.sin(seconds * 1.1 + phase)
+        cx = int(x + swing)
+        cy = int(wire_y + string_len + radius)
+        pygame.draw.line(surface, (180, 190, 200), (x, wire_y),
+                         (cx, cy - radius + 1), 1)
+        pygame.draw.circle(surface, (214, 174, 78), (cx, cy - radius), 3)
+        _draw_ornament(surface, (cx, cy), radius, color)
+
+
+def _snow_specs():
+    """Постоянные хлопья: (x, скорость, фаза, размер, крупное ли)."""
+    global _SNOW_CACHE
+    if _SNOW_CACHE is not None:
+        return _SNOW_CACHE
+    rng = random.Random(20251225)
+    specs = []
+    for _ in range(64):
+        specs.append((rng.uniform(0, SCREEN_WIDTH), rng.uniform(10, 30),
+                      rng.uniform(0, 6.28), rng.choice((1, 1, 2)), False))
+    for _ in range(22):
+        specs.append((rng.uniform(0, SCREEN_WIDTH), rng.uniform(30, 55),
+                      rng.uniform(0, 6.28), rng.choice((2, 2, 3)), True))
+    _SNOW_CACHE = specs
+    return specs
+
+
+def draw_snow(surface, seconds):
+    """Падающий снег: позиции считаются от времени, поэтому не зависят от FPS."""
+    global _SNOW_LAYER
+    if _SNOW_LAYER is None:
+        _SNOW_LAYER = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
+    layer = _SNOW_LAYER
+    layer.fill((0, 0, 0, 0))
+    span = SCREEN_HEIGHT + 24.0
+    for index, (x, speed, phase, size, big) in enumerate(_snow_specs()):
+        y = (index * 37.0 + speed * seconds) % span - 12.0
+        px = int((x + 6.0 * math.sin(phase + seconds * 0.8)) % SCREEN_WIDTH)
+        alpha = 200 if big else 120
+        pygame.draw.circle(layer, (255, 255, 255, alpha), (px, int(y)), size)
+    surface.blit(layer, (0, 0))
+
+
 def draw_garland(surface, seconds):
-    spacing = 26
-    for edge_y in (5, SCREEN_HEIGHT - 6):
-        for index, x in enumerate(range(14, SCREEN_WIDTH - 8, spacing)):
-            color = HOLIDAY_COLORS[index % len(HOLIDAY_COLORS)]
-            twinkle = 0.5 + 0.5 * math.sin(seconds * 2.4 + index * 0.9)
-            intensity = 0.55 + 0.45 * twinkle
-            radius = 2 + int(2.5 * intensity)
-            pygame.draw.circle(surface, tuple(int(c * intensity) for c in color),
-                               (x, edge_y), radius)
-            pygame.draw.circle(surface, (255, 255, 255), (x, edge_y), max(1, radius // 2))
+    """Новогоднее оформление: снег по фону, гирлянда с шарами сверху."""
+    draw_snow(surface, seconds)
+    draw_garland_lights(surface, seconds)
+    draw_garland_ornaments(surface, seconds)
 
 
 def weather_icon_kind(code):
@@ -589,9 +705,35 @@ def run_custom_command(command_text):
 
 _battery_bus = None
 _battery_failed = False
+_battery_history = []
+_battery_smooth = {"percent": None, "state": "unknown", "pending": None}
 
 
-def get_battery_level():
+def _smooth_battery(percent, state):
+    """Сглаживает процент (скользящее среднее) и держит состояние с подтверждением."""
+    prev = _battery_smooth["percent"]
+    if prev is None:
+        _battery_smooth["percent"] = percent
+    else:
+        _battery_smooth["percent"] = round(prev * 0.7 + percent * 0.3)
+    _battery_smooth["percent"] = max(0, min(100, _battery_smooth["percent"]))
+
+    old_state = _battery_smooth["state"]
+    if state == "unknown":
+        _battery_smooth["pending"] = None
+    elif state != old_state:
+        if _battery_smooth.get("pending") == state:
+            _battery_smooth["state"] = state
+            _battery_smooth["pending"] = None
+        else:
+            _battery_smooth["pending"] = state
+    else:
+        _battery_smooth["pending"] = None
+    return _battery_smooth["percent"], _battery_smooth["state"]
+
+
+def _read_battery():
+    """(проценты, мВ шины, мВ шунта) или None. Шунт: + заряд, − разряд."""
     global _battery_bus, _battery_failed
     if not HAS_SMBUS or _battery_failed:
         return None
@@ -601,11 +743,20 @@ def get_battery_level():
         raw = _battery_bus.read_word_data(0x42, 0x02)
         voltage_raw = ((raw & 0xFF) << 8) | ((raw >> 8) & 0xFF)
         voltage_mv = (voltage_raw >> 3) * 4
+
+        raw_shunt = _battery_bus.read_word_data(0x42, 0x01)
+        shunt_raw = ((raw_shunt & 0xFF) << 8) | ((raw_shunt >> 8) & 0xFF)
+        if shunt_raw & 0x8000:
+            shunt_raw -= 0x10000
+        shunt_mv = shunt_raw * 10 / 1000.0  # LSB 10 мкВ
+
         if voltage_mv > 8400:
-            return 100
-        if voltage_mv < 6000:
-            return 0
-        return max(0, min(100, int((voltage_mv - 6000) / (8400 - 6000) * 100)))
+            percent = 100
+        elif voltage_mv < 6000:
+            percent = 0
+        else:
+            percent = int((voltage_mv - 6000) / (8400 - 6000) * 100)
+        return max(0, min(100, percent)), voltage_mv, shunt_mv
     except Exception:
         # при ошибке один раз закрываем шину и больше не дёргаем железо
         _battery_failed = True
@@ -616,6 +767,67 @@ def get_battery_level():
                 pass
             _battery_bus = None
         return None
+
+
+def get_battery_level():
+    data = _read_battery()
+    if not data:
+        return None
+    return _smooth_battery(data[0], "unknown")[0]
+
+
+def get_battery_status():
+    """(проценты, состояние): charging / discharging / unknown."""
+    data = _read_battery()
+    if not data:
+        return None, "unknown"
+    percent, voltage_mv, shunt_mv = data
+    now = time.time()
+    _battery_history.append((now, voltage_mv))
+    del _battery_history[:-40]
+
+    state = "unknown"
+    if shunt_mv > 2.0:
+        state = "charging"
+    elif shunt_mv < -2.0:
+        state = "discharging"
+    else:
+        # шунт молчит — смотрим наклон напряжения за последнюю минуту
+        older = [item for item in _battery_history if now - item[0] >= 60]
+        if older:
+            delta = voltage_mv - older[0][1]
+            if delta >= 8:
+                state = "charging"
+            elif delta <= -8:
+                state = "discharging"
+    return _smooth_battery(percent, state)
+
+
+def draw_battery_icon(surface, right_x, y, percent, state, colors):
+    """Иконка батареи: заливка по уровню, молния при зарядке."""
+    width, height = 30, 15
+    x = right_x - width - 4
+    border = colors["text_dim"]
+    if state == "charging":
+        border = colors["salad"]
+    elif percent <= 20:
+        border = colors["error"]
+    pygame.draw.rect(surface, border, pygame.Rect(x, y, width, height), 2,
+                     border_radius=3)
+    pygame.draw.rect(surface, border, pygame.Rect(x + width, y + 4, 3, 7),
+                     border_radius=1)
+    inner = int((width - 6) * max(0, min(100, percent)) / 100)
+    if inner > 0:
+        fill = (colors["salad"] if percent > 60
+                else colors["accent"] if percent > 30 else colors["error"])
+        pygame.draw.rect(surface, fill, pygame.Rect(x + 3, y + 3, inner, height - 6),
+                         border_radius=1)
+    if state == "charging":
+        cx = x + width // 2
+        bolt = [(cx + 3, y + 2), (cx - 4, y + 8), (cx - 1, y + 8),
+                (cx - 3, y + height - 2), (cx + 4, y + 6), (cx + 1, y + 6)]
+        pygame.draw.polygon(surface, (255, 255, 255), bolt)
+    return x
 
 
 # ========================================
@@ -1170,6 +1382,7 @@ def stop_thinking_sound():
     global _thinking_proc
     proc = _thinking_proc
     _thinking_proc = None
+
     if proc is None:
         return
     if proc.poll() is None:
@@ -1401,40 +1614,6 @@ def speak_piper_sync(text):
 LLM_HIT_LIMIT = {"value": False}
 
 
-def _iter_tokens(response, kind):
-    """Отдаёт текстовые куски из SSE (llama.cpp) или NDJSON (ollama)."""
-    for raw in response.iter_lines():
-        if not raw:
-            continue
-        line = raw.decode("utf-8", "replace").strip()
-        if not line:
-            continue
-        if line.startswith("data:"):
-            line = line[5:].strip()
-        if not line or line == "[DONE]":
-            continue
-        try:
-            chunk = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if "error" in chunk:
-            raise RuntimeError(str(chunk["error"])[:200])
-        # модель упёрлась в лимит токенов — ответ оборван
-        if chunk.get("stopped_limit") or chunk.get("done_reason") == "length":
-            LLM_HIT_LIMIT["value"] = True
-        if kind == "completion":
-            piece = chunk.get("content") or ""
-        elif kind == "openai":
-            choices = chunk.get("choices") or []
-            piece = ""
-            if choices:
-                piece = (choices[0].get("delta") or {}).get("content") or ""
-        else:
-            piece = (chunk.get("message") or {}).get("content") or ""
-        if piece:
-            yield piece
-
-
 def _strip_think(pieces):
     """Убирает <think>…</think> и служебные токены из потока."""
     buf = ""
@@ -1485,32 +1664,7 @@ def _chatml(messages):
 
 
 def _build_payload(provider, messages):
-    kind = provider["kind"]
-    max_tokens = provider.get("max_tokens", 200)
-    if kind == "completion":
-        return {
-            "prompt": _chatml(messages),
-            "n_predict": max_tokens,
-            "temperature": 0.3,
-            "top_p": 0.9,
-            "repeat_penalty": 1.15,
-            # "\n\n" в стопах обрывал ответ на первом пустом переводе строки
-            "stop": ["<|im_end|>", "<|im_start|>"],
-            "stream": True,
-        }
-    if kind == "ollama":
-        return {
-            "model": provider["model"],
-            "messages": messages,
-            "stream": True,
-            "options": {"num_predict": max_tokens, "temperature": 0.5},
-        }
-    return {
-        "messages": messages,
-        "stream": True,
-        "max_tokens": max_tokens,
-        "temperature": 0.3,
-    }
+    return llm_providers.build_payload(provider, messages, _chatml)
 
 
 def _cut_sentences(text, limit=None):
@@ -1540,9 +1694,12 @@ def warm_up_llm():
         payload.get("options", {}).pop("num_predict", None)
     started = time.time()
     try:
-        requests.post(provider["url"], json=payload, timeout=120)
-        print(f"[LLM] прогрев за {time.time() - started:.1f} с", file=sys.stderr)
-        esp_panel.clear(esp_panel.NODE_LLM)
+        if provider.get("kind") != "gigachat":
+            headers = llm_providers.build_headers(provider, None)
+            requests.post(llm_providers._chat_url(provider), json=payload,
+                          headers=headers, timeout=120)
+            print(f"[LLM] прогрев за {time.time() - started:.1f} с", file=sys.stderr)
+            esp_panel.clear(esp_panel.NODE_LLM)
     except Exception as exc:
         print(f"[LLM] прогрев не удался: {exc}", file=sys.stderr)
         esp_panel.report(esp_panel.NODE_LLM, esp_panel.STATE_NO_ANSWER)
@@ -1551,6 +1708,15 @@ def warm_up_llm():
 def _take_speech_chunk(buffer):
     """Готовая к озвучке фраза и остаток буфера (логика в speech_split)."""
     return speech_split.take_speech_chunk(buffer, SOFT_SPLIT_CHARS, SOFT_MIN_CHARS)
+
+
+def _provider_pieces(provider, r):
+    """Поток кусков текста с учётом обрыва по лимиту токенов."""
+    for piece, hit_limit in llm_providers.iter_tokens(r, provider["kind"]):
+        if hit_limit:
+            LLM_HIT_LIMIT["value"] = True
+        if piece:
+            yield piece
 
 
 def ask_llm_streaming(command, ui_ref):
@@ -1566,12 +1732,8 @@ def ask_llm_streaming(command, ui_ref):
     sentence_buffer = ""
     try:
         for provider in LLM_PROVIDERS:
-            kind = provider["kind"]
-            payload = _build_payload(provider, messages)
-            try:
-                r = requests.post(provider["url"], json=payload, stream=True, timeout=LLM_TIMEOUT)
-            except Exception as e:
-                print(f"[LLM] {provider['name']} недоступен: {e}")
+            r = llm_providers.ask_streaming(provider, messages, LLM_TIMEOUT, _chatml)
+            if r is None:
                 continue
             if r.status_code != 200:
                 print(f"[LLM] {provider['name']}: HTTP {r.status_code}")
@@ -1581,7 +1743,7 @@ def ask_llm_streaming(command, ui_ref):
             print(f"[LLM] {provider['name']}")
             enough = False
             try:
-                for piece in _strip_think(_iter_tokens(r, kind)):
+                for piece in _strip_think(_provider_pieces(provider, r)):
                     full_text += piece
                     sentence_buffer += piece
                     ui_ref.response = full_text.strip()
@@ -2039,6 +2201,14 @@ class VoiceEngine:
         compact = text.replace(" ", "").replace("ё", "е")
         return any(word in compact for word in WAKE_COMPACT)
 
+    @staticmethod
+    def _strip_wake(text):
+        """Убирает слово-активатор из фразы, оставляя саму команду."""
+        rest = text
+        for word in WAKE_WORDS:
+            rest = rest.replace(word, " ")
+        return " ".join(rest.split())
+
     def _load_stop_model(self):
         """Малая модель только для «ЧайОК, стоп» во время озвучки."""
         path = os.path.join(PROJECT_DIR, "vosk-model-small")
@@ -2123,11 +2293,23 @@ class VoiceEngine:
         total = sum(sample * sample for sample in chunk)
         return min(1.0, (total / max(1, len(chunk))) ** 0.5 / 6000.0)
 
-    def _start_listening(self):
+    def _can_end_early(self, partial):
+        """Закончить фразу по затихшему частичному тексту, но не на одном активаторе.
+
+        «чай ок», «чаекчаек» и прочие распознанные формы слова-активатора —
+        ещё не команда: ждём, пока человек договорит.
+        """
+        rest = self._strip_wake(partial)
+        if not rest:
+            return False
+        return len(rest.split()) >= EARLY_ENDPOINT_MIN_WORDS or len(rest) >= 10
+
+    def _start_listening(self, beep=True):
         global followup_until
         self.state = "listening"
         self.wake_detected = True
-        play_effect(ACTIVATION_SOUND, level=0.5)
+        if beep:
+            play_effect(ACTIVATION_SOUND, level=1.0)
         self.command_text = ""
         self.last_text_time = time.time()
         self._partial_text = ""
@@ -2229,7 +2411,13 @@ class VoiceEngine:
                         self._capture_for_calib(text)
                 elif self.state == "waiting":
                     if self._is_wake_word(text) or self._in_followup(text):
-                        self._start_listening()
+                        in_followup = self._in_followup(text)
+                        rest = text if in_followup else self._strip_wake(text)
+                        self._start_listening(beep=not rest)
+                        # «ЧайОК, как дела» приходит одной фразой — команду не теряем
+                        if rest:
+                            self.command_text = rest
+                            self.last_text_time = time.time()
                 elif self.state == "listening":
                     if text:
                         self.command_text += " " + text
@@ -2241,7 +2429,8 @@ class VoiceEngine:
                     self.calib_live_text = pt
                 elif pt:
                     if self.state == "waiting" and self._is_wake_word(pt):
-                        self._start_listening()
+                        # если в частичной фразе уже есть команда — сигналом не глушим
+                        self._start_listening(beep=not self._strip_wake(pt))
                     elif self.state == "listening":
                         self.last_text_time = time.time()
                         if pt != self._partial_text:
@@ -2249,9 +2438,9 @@ class VoiceEngine:
                             self._partial_since = time.time()
                         elif (EARLY_ENDPOINT > 0 and self._partial_since
                               and time.time() - self._partial_since >= EARLY_ENDPOINT
-                              and (len(pt.split()) >= EARLY_ENDPOINT_MIN_WORDS
-                                   or len(pt) >= 10)):
+                              and self._can_end_early(pt)):
                             # текст не меняется — человек договорил, не ждём 2,5 с
+                            self.command_text = (self.command_text + " " + pt).strip()
                             self.state = "processing"
 
             if self.state == "listening" and time.time() - self.last_text_time > COMMAND_SILENCE:
@@ -2270,7 +2459,11 @@ class VoiceEngine:
             if radio_mod.player.active():
                 radio_mod.player.restore()
             if not cmd:
-                return "привет"
+                # услышали только «ЧайОК»: команды нет, ждём следующую фразу,
+                # а не отвечаем «привет» из quick.py
+                print("[mic] после активатора нет команды — жду фразу", file=sys.stderr)
+                self.wake_detected = True
+                return None
             return cmd
         return None
 
@@ -2508,6 +2701,8 @@ class ChayOKUI:
     def _draw_idle(self):
         """Заставка: сезонный фон, крупные часы, дата, подсказка."""
         self._paint_bg("idle")
+        if holiday_mode():
+            draw_snow(screen, pygame.time.get_ticks() / 1000.0)
 
         now = datetime.datetime.now()
 
@@ -2521,6 +2716,31 @@ class ChayOKUI:
         centered(f"{WEEKDAYS[now.weekday()]}, {now.day} {MONTHS[now.month - 1]}",
                  font_idle_date, COLORS["text"], 292)
         centered("скажи «ЧайОК»", font_idle_hint, COLORS["primary"], 444)
+        self._draw_battery(458)
+        if holiday_mode():
+            seconds = pygame.time.get_ticks() / 1000.0
+            draw_garland_lights(screen, seconds)
+            draw_garland_ornaments(screen, seconds)
+
+    def _draw_battery(self, y=432, right=SCREEN_WIDTH - 30):
+        """Иконка батареи + текст, выровнено вправо. Ничего не рисует без батареи."""
+        level, state = get_battery_status()
+        if level is None:
+            return
+        if state == "charging":
+            label = f"{level}% · заряжается"
+            color = COLORS["salad"]
+        elif state == "discharging":
+            label = f"{level}% · от батареи"
+            color = COLORS["text_dim"]
+        else:
+            label = f"{level}%"
+            color = (COLORS["salad"] if level > 60
+                     else COLORS["accent"] if level > 30 else COLORS["error"])
+        rendered = font_small.render(label, True, color)
+        text_x = right - rendered.get_width()
+        draw_battery_icon(screen, text_x - 8, y - 1, level, state, COLORS)
+        screen.blit(rendered, (text_x, y))
 
     def setup_buttons(self):
         btn_w, btn_h, spacing = 105, 45, 6
@@ -2582,6 +2802,8 @@ class ChayOKUI:
 
     def _draw_stop_screen(self, status_text):
         screen.fill(COLORS["bg"])
+        if holiday_mode():
+            draw_garland(screen, pygame.time.get_ticks() / 1000.0)
         screen.blit(font_title.render("ChayOK", True, COLORS["primary"]), (30, 20))
         screen.blit(font_status.render(status_text, True, COLORS["error"]), (30, 110))
         sub = font_small.render("Скажи «стоп» или нажми кнопку", True, COLORS["text_dim"])
@@ -2591,8 +2813,6 @@ class ChayOKUI:
         btn_text = font_title.render("СТОП", True, (255, 255, 255))
         screen.blit(btn_text, btn_text.get_rect(center=btn_rect.center))
         self.alarm_stop_rect = btn_rect
-        if holiday_mode():
-            draw_garland(screen, pygame.time.get_ticks() / 1000.0)
         pygame.display.flip()
 
     def update_display_alarm(self):
@@ -2984,6 +3204,9 @@ class ChayOKUI:
             print("[idle] экран включён", file=sys.stderr)
 
         self._paint_bg("radio" if radio_mod.player.active() else "main")
+        if holiday_mode():
+            # снег и гирлянда под интерфейсом: надписи и карточки остаются читаемыми
+            draw_garland(screen, pygame.time.get_ticks() / 1000.0)
 
         # посимвольный вывод ответа
         now_ms = pygame.time.get_ticks()
@@ -3062,8 +3285,6 @@ class ChayOKUI:
             lines = wrap_text(visible_text, font_text, card_w - 40)
             y = 168
             max_lines = (card.height - 36) // 30
-            if radio_mod.player.active():
-                max_lines -= 1  # внизу карточки живут волны радио
             shown = lines[-max_lines:] if lines else []
             if len(lines) > max_lines:
                 shown[0] = "… " + shown[0]
@@ -3071,45 +3292,43 @@ class ChayOKUI:
                 screen.blit(font_text.render(line, True, COLORS["text"]), (50, y))
                 y += 30
 
-            if radio_mod.player.active():
-                wave_rect = pygame.Rect(card.left + 14, card.bottom - 34, card.width - 28, 28)
-                draw_radio_waves(screen, wave_rect, now_ms / 1000.0)
+            if self.weather_data and "Ошибка" not in self.weather_data:
+                wx, wy = SCREEN_WIDTH - 280, 150
+                panel = pygame.Rect(wx, wy, 250, 190)
+                weather_bg = screen_background("weather")
+                if weather_bg:
+                    backdrop = card_backdrop(panel, weather_bg, 200)
+                    if backdrop is not None:
+                        screen.blit(backdrop, (panel.x, panel.y))
+                veil = pygame.Surface((panel.width, panel.height), pygame.SRCALPHA)
+                draw_rounded_rect(veil, (6, 10, 14, 90),
+                                  pygame.Rect(0, 0, panel.width, panel.height), 8)
+                screen.blit(veil, (panel.x, panel.y))
+                pygame.draw.rect(screen, COLORS["secondary"], panel, 1, border_radius=8)
 
-        if self.weather_data and "Ошибка" not in self.weather_data:
-            wx, wy = SCREEN_WIDTH - 280, 150
-            panel = pygame.Rect(wx, wy, 250, 190)
-            self._card(panel, COLORS["secondary"])
+                icon_kind = weather_icon_kind(self.weather_data.get("_code", 3))
+                draw_weather_icon(screen, icon_kind, pygame.Rect(wx + 10, wy + 10, 64, 64))
 
-            icon_kind = weather_icon_kind(self.weather_data.get("_code", 3))
-            draw_weather_icon(screen, icon_kind, pygame.Rect(wx + 10, wy + 10, 64, 64))
+                # описание переносится по словам: "Небольшие снежные ливни" не влезает в строку
+                header_lines = wrap_text(str(self.weather_data.get("Погода", "")).capitalize(),
+                                         font_tiny, 148)[:3]
+                text_y = wy + 12
+                for line in header_lines:
+                    screen.blit(font_tiny.render(line, True, COLORS["text"]), (wx + 84, text_y))
+                    text_y += 22
 
-            # описание переносится по словам: "Небольшие снежные ливни" не влезает в строку
-            header_lines = wrap_text(str(self.weather_data.get("Погода", "")).capitalize(),
-                                     font_tiny, 148)[:3]
-            text_y = wy + 12
-            for line in header_lines:
-                screen.blit(font_tiny.render(line, True, COLORS["text"]), (wx + 84, text_y))
-                text_y += 22
-
-            y_offset = max(wy + 80, text_y + 6)
-            rows = [(k, v) for k, v in self.weather_data.items()
-                    if not k.startswith("_") and k != "Погода"]
-            for key, value in rows[:4]:
-                for line in wrap_text(f"{key}: {value}", font_tiny, panel.width - 24)[:2]:
-                    screen.blit(font_tiny.render(line, True, COLORS["text"]), (wx + 12, y_offset))
-                    y_offset += 22
+                y_offset = max(wy + 80, text_y + 6)
+                rows = [(k, v) for k, v in self.weather_data.items()
+                        if not k.startswith("_") and k != "Погода"]
+                for key, value in rows[:4]:
+                    for line in wrap_text(f"{key}: {value}", font_tiny, panel.width - 24)[:2]:
+                        screen.blit(font_tiny.render(line, True, COLORS["text"]), (wx + 12, y_offset))
+                        y_offset += 22
 
         if self.subtext:
             screen.blit(font_small.render(self.subtext, True, COLORS["text_dim"]), (30, 432))
-        bat_level = get_battery_level()
-        if bat_level is not None:
-            bat_color = (COLORS["salad"] if bat_level > 60
-                         else COLORS["accent"] if bat_level > 30 else COLORS["error"])
-            bat_text = font_small.render(f"Battery: {bat_level}%", True, bat_color)
-        else:
-            bat_text = font_small.render("Battery: --%", True, COLORS["text_dim"])
-        # справа, чтобы не наезжать на подпись и логотип
-        screen.blit(bat_text, (SCREEN_WIDTH - 240, 432))
+        self._draw_battery(432)
+
         if self.show_buttons and not radio_mod.player.active():
             mouse_pos = pygame.mouse.get_pos()
             for btn in self.buttons:
@@ -3132,8 +3351,6 @@ class ChayOKUI:
         if self.show_buttons and radio_mod.player.active():
             self._draw_player()
 
-        if holiday_mode():
-            draw_garland(screen, now_ms / 1000.0)
         pygame.display.flip()
 
 

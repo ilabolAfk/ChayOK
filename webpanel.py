@@ -38,6 +38,21 @@ def _password():
     return str(config.get("web", "password", default="") or "")
 
 
+def _llm_key_state():
+    """Есть ли ключ GigaChat: сам ключ в браузер не отдаём."""
+    path = os.path.join(BASE_DIR, "secrets", "gigachat.txt")
+    key = ""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            key = f.read().strip()
+    except OSError:
+        pass
+    masked = ""
+    if key:
+        masked = key[:4] + "…" + key[-4:] if len(key) > 10 else "••••"
+    return {"has_key": bool(key), "masked": masked}
+
+
 def _authorized(handler):
     password = _password()
     if not password:
@@ -461,6 +476,13 @@ pre {
     <div class="field"><label>Ждать ответ, с</label>
       <input id="v_read" type="number" step="10" min="10" max="600"></div>
   </div>
+  <label style="margin-top:10px">Нейросеть для ответов</label>
+  <select id="v_backend" onchange="toggleBackend()"></select>
+  <div id="v_gc_row" style="display:none">
+    <label>Ключ авторизации GigaChat (developers.sber.ru)</label>
+    <input id="v_gc_key" type="password" autocomplete="off"
+           placeholder="вставьте ключ авторизации">
+  </div>
 </div>
 
 <div class="card">
@@ -481,6 +503,12 @@ pre {
   <select id="v_debug">
     <option value="1">показывать</option>
     <option value="0">скрыть</option>
+  </select>
+  <label style="margin-top:12px">Новогодняя гирлянда и снег</label>
+  <select id="v_holiday">
+    <option value="auto">по календарю (декабрь — 5 января)</option>
+    <option value="on">включить</option>
+    <option value="off">выключить</option>
   </select>
   <label style="margin-top:12px">Подложка под текстом ответа</label>
   <div class="row">
@@ -635,6 +663,31 @@ async function loadWallpapers(selected) {
   sel.value = selected || current || '';
 }
 
+function fillBackends(llm) {
+  const sel = document.getElementById('v_backend');
+  const list = (llm && llm.providers) || [];
+  const current = (llm && llm.backend) || 'auto';
+  sel.innerHTML = '<option value="auto">по порядку (локально, потом резерв)</option>' +
+    list.map(p => `<option value="${p.id || p.kind}">${p.name || p.id || p.kind}</option>`).join('');
+  sel.value = current;
+  if (!sel.value) sel.value = 'auto';
+  toggleBackend();
+}
+
+function toggleBackend() {
+  const sel = document.getElementById('v_backend');
+  const row = document.getElementById('v_gc_row');
+  if (row) row.style.display = sel.value === 'gigachat' ? 'block' : 'none';
+}
+
+async function loadGigachatKey() {
+  const data = await api('llm_key');
+  const inp = document.getElementById('v_gc_key');
+  if (data && inp) inp.placeholder = data.has_key
+    ? 'ключ сохранён (' + data.masked + ')' : 'вставьте ключ авторизации';
+  if (inp) inp.value = '';
+}
+
 async function loadSettings() {
   cfg = await api('config');
   if (!cfg) return;
@@ -644,6 +697,8 @@ async function loadSettings() {
   set('v_prompt', cfg.llm.system_prompt);
   set('v_hist', cfg.llm.history_limit);
   set('v_read', cfg.llm.timeout_read);
+  fillBackends(cfg.llm || {});
+  await loadGigachatKey();
   set('v_wake', (cfg.voice_input.wake_words || []).join(', '));
   set('v_silence', cfg.voice_input.command_silence);
   set('v_follow', cfg.voice_input.followup_seconds);
@@ -654,6 +709,7 @@ async function loadSettings() {
   set('v_pw', cfg.web.password || '');
   const screen = cfg.screen || {};
   set('v_debug', screen.debug_line === false ? '0' : '1');
+  set('v_holiday', screen.holiday || 'auto');
   await loadImages(screen.answer_image || '');
   await loadWallpapers();
   set('v_bgalpha', Math.round((screen.answer_alpha || 0) / 255 * 100));
@@ -669,6 +725,15 @@ async function saveSettings() {
   updated.llm.system_prompt = val('v_prompt');
   updated.llm.history_limit = Math.round(num('v_hist', 4));
   updated.llm.timeout_read = Math.round(num('v_read', 180));
+  updated.llm.backend = val('v_backend');
+  const gcKey = val('v_gc_key').trim();
+  if (gcKey) {
+    const keyRes = await api('llm_key', {provider: 'gigachat', key: gcKey});
+    if (!keyRes) {
+      document.getElementById('cfg_state').textContent = 'ключ GigaChat не сохранился';
+      return;
+    }
+  }
   updated.voice_input.wake_words = val('v_wake').split(',')
       .map(w => w.trim().toLowerCase()).filter(w => w.length > 0);
   updated.voice_input.command_silence = num('v_silence', 2.5);
@@ -680,6 +745,7 @@ async function saveSettings() {
   updated.web.password = val('v_pw');
   updated.screen = updated.screen || {};
   updated.screen.debug_line = val('v_debug') !== '0';
+  updated.screen.holiday = val('v_holiday');
   updated.screen.answer_image = val('v_bgimg');
   updated.screen.answer_alpha = Math.round(
       Math.max(0, Math.min(100, num('v_bgalpha', 35))) * 255 / 100);
@@ -1008,6 +1074,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/config":
             self._json(config.as_dict())
             return
+        if path == "/api/llm_key":
+            self._json(_llm_key_state())
+            return
         if path == "/api/device":
             self._json(_device_provider() if _device_provider else {})
             return
@@ -1151,6 +1220,22 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/config":
                 self._json(config.save(data))
+                return
+
+            if path == "/api/llm_key":
+                provider = str(data.get("provider", "")).strip().lower()
+                if provider not in ("gigachat", "vercel"):
+                    raise ValueError("неизвестный провайдер")
+                key = str(data.get("key", "")).strip()
+                if not key or len(key) > 4000:
+                    raise ValueError("пустой ключ")
+                if "\n" in key or "\r" in key:
+                    raise ValueError("ключ в одну строку")
+                folder = os.path.join(BASE_DIR, "secrets")
+                os.makedirs(folder, exist_ok=True)
+                with open(os.path.join(folder, provider + ".txt"), "w", encoding="utf-8") as f:
+                    f.write(key + "\n")
+                self._json(_llm_key_state())
                 return
 
             if path == "/api/images/upload":
