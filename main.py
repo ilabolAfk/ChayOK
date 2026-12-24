@@ -74,6 +74,10 @@ COMMAND_SILENCE = float(config.get("voice_input", "command_silence", default=2.5
 # если распознанный текст не меняется столько секунд — заканчиваем фразу раньше
 EARLY_ENDPOINT = float(config.get("voice_input", "early_endpoint", default=1.2))
 EARLY_ENDPOINT_MIN_WORDS = int(config.get("voice_input", "early_endpoint_words", default=2))
+# фоновый шум не должен держать «слушаю»: затишье в микрофоне тоже заканчивает фразу
+SILENCE_LEVEL = float(config.get("voice_input", "silence_level", default=0.03))
+SILENCE_SECONDS = float(config.get("voice_input", "silence_seconds", default=1.0))
+MAX_LISTEN_SECONDS = float(config.get("voice_input", "max_listen_seconds", default=12.0))
 HISTORY_LIMIT = int(config.get("llm", "history_limit", default=4))
 FOLLOWUP_SECONDS = float(config.get("voice_input", "followup_seconds", default=5))
 
@@ -2166,6 +2170,8 @@ class VoiceEngine:
         self.last_text_time = 0
         self._partial_text = ""
         self._partial_since = 0.0
+        self._listen_since = 0.0
+        self._quiet_since = None
         self.process = None
         self._muted = False
         self._mic_error = False
@@ -2304,6 +2310,18 @@ class VoiceEngine:
             return False
         return len(rest.split()) >= EARLY_ENDPOINT_MIN_WORDS or len(rest) >= 10
 
+    def _has_command_text(self):
+        """Есть ли после активатора хоть какая-то команда."""
+        return bool(self._strip_wake(self.command_text or "").strip()
+                    or self._strip_wake(self._partial_text or "").strip())
+
+    def _finish_listening(self, partial=""):
+        """Закончить приём команды: дописать частичный текст и перейти к ответу."""
+        partial = (partial or "").strip()
+        if partial:
+            self.command_text = (self.command_text + " " + partial).strip()
+        self.state = "processing"
+
     def _start_listening(self, beep=True):
         global followup_until
         self.state = "listening"
@@ -2314,6 +2332,8 @@ class VoiceEngine:
         self.last_text_time = time.time()
         self._partial_text = ""
         self._partial_since = 0.0
+        self._listen_since = time.time()
+        self._quiet_since = None
         followup_until = 0.0
         # пока ждём команду, радио приглушается
         if radio_mod.player.active():
@@ -2422,6 +2442,8 @@ class VoiceEngine:
                     if text:
                         self.command_text += " " + text
                         self.last_text_time = time.time()
+                        self._partial_text = ""
+                        self._partial_since = 0.0
             else:
                 part = json.loads(self.recognizer.PartialResult())
                 pt = part.get("partial", "").lower()
@@ -2432,19 +2454,33 @@ class VoiceEngine:
                         # если в частичной фразе уже есть команда — сигналом не глушим
                         self._start_listening(beep=not self._strip_wake(pt))
                     elif self.state == "listening":
-                        self.last_text_time = time.time()
                         if pt != self._partial_text:
                             self._partial_text = pt
                             self._partial_since = time.time()
+                            # тишину меряем по последнему изменению текста, а не по
+                            # каждому кадру: фоновый шум иначе держит слушание вечно
+                            self.last_text_time = time.time()
                         elif (EARLY_ENDPOINT > 0 and self._partial_since
                               and time.time() - self._partial_since >= EARLY_ENDPOINT
                               and self._can_end_early(pt)):
                             # текст не меняется — человек договорил, не ждём 2,5 с
-                            self.command_text = (self.command_text + " " + pt).strip()
-                            self.state = "processing"
+                            self._finish_listening(pt)
 
-            if self.state == "listening" and time.time() - self.last_text_time > COMMAND_SILENCE:
-                self.state = "processing"
+            if self.state == "listening":
+                now = time.time()
+                if self.level >= SILENCE_LEVEL:
+                    self._quiet_since = None
+                elif self._quiet_since is None:
+                    self._quiet_since = now
+                if (self._quiet_since is not None
+                        and now - self._quiet_since >= SILENCE_SECONDS
+                        and self._has_command_text()):
+                    # в микрофоне тихо — человек договорил, не слушаем фоновый шум
+                    self._finish_listening(self._partial_text)
+                elif self._listen_since and now - self._listen_since >= MAX_LISTEN_SECONDS:
+                    self._finish_listening(self._partial_text)
+                elif now - self.last_text_time > COMMAND_SILENCE:
+                    self.state = "processing"
             time.sleep(0.01)
 
     def get_command(self):

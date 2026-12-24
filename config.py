@@ -84,6 +84,9 @@ DEFAULT = {
     "voice_input": {
         "wake_words": ["чайок", "чаек", "чаёк", "чай ок"],
         "command_silence": 2.5,
+        "silence_level": 0.03,
+        "silence_seconds": 1.0,
+        "max_listen_seconds": 12.0,
         "followup_seconds": 5,
     },
     "weather": {

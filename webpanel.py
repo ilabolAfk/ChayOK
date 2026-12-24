@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -51,6 +52,35 @@ def _llm_key_state():
     if key:
         masked = key[:4] + "…" + key[-4:] if len(key) > 10 else "••••"
     return {"has_key": bool(key), "masked": masked}
+
+
+def _service_logs(lines=80):
+    """Последние строки журнала chayok: journalctl, иначе локальный log.txt."""
+    try:
+        lines = max(1, min(int(lines), 400))
+    except (TypeError, ValueError):
+        lines = 80
+    try:
+        out = subprocess.run(
+            ["journalctl", "-u", "chayok", "-n", str(lines), "--no-pager", "-o", "short-iso"],
+            capture_output=True, text=True, timeout=5)
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.splitlines()[-lines:], "journalctl"
+    except Exception:
+        pass
+    log_file = os.path.join(BASE_DIR, "log.txt")
+    try:
+        with open(log_file, "r", encoding="utf-8", errors="replace") as handle:
+            return handle.read().splitlines()[-lines:], "log.txt"
+    except OSError:
+        return [], ""
+
+
+def _config_backup_body():
+    """Текст резервной копии config.json и имя файла для скачивания."""
+    body = json.dumps(config.as_dict(), ensure_ascii=False, indent=2)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    return body, f"chayok-config-{stamp}.json"
 
 
 def _authorized(handler):
@@ -466,6 +496,12 @@ pre {
     <div class="field"><label>Окно продолжения, с</label>
       <input id="v_follow" type="number" step="1" min="0" max="30"></div>
   </div>
+  <div class="row">
+    <div class="field"><label>Затишье в микрофоне до конца фразы, с</label>
+      <input id="v_quiet" type="number" step="0.1" min="0.3" max="5"></div>
+    <div class="field"><label>Максимум слушания, с</label>
+      <input id="v_maxlisten" type="number" step="1" min="3" max="60"></div>
+  </div>
 </div>
 
 <div class="card">
@@ -592,6 +628,30 @@ pre {
        padding:8px;font-size:12px;max-height:200px;overflow:auto;margin:10px 0 0"></pre>
 </div>
 
+<div class="card">
+  <div class="row" style="justify-content:space-between;align-items:baseline">
+    <div class="status">Журнал</div>
+    <div class="status" id="logs_state">—</div>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <button onclick="loadLogs()">Обновить журнал</button>
+    <button class="alt" id="logs_auto" onclick="toggleLogsAuto()">Автообновление: выкл</button>
+  </div>
+  <pre id="logs_box" style="max-height:260px">—</pre>
+</div>
+
+<div class="card">
+  <div class="status">Резервная копия настроек</div>
+  <div class="row" style="margin-top:8px;align-items:center;flex-wrap:wrap">
+    <button onclick="downloadConfig()">Скачать config.json</button>
+    <input id="cfg_restore_file" type="file" accept="application/json,.json" style="display:none">
+    <button class="alt" onclick="document.getElementById('cfg_restore_file').click()">Восстановить из файла</button>
+    <span id="cfg_restore_state" class="status" style="margin:0"></span>
+  </div>
+  <div class="status" style="margin-top:8px">В копии все настройки (ключи из secrets/ не входят).
+    После восстановления нажмите «Перезапустить ЧайОК».</div>
+</div>
+
 <script>
 const token = new URLSearchParams(location.search).get('token') || '';
 let cfg = null;
@@ -702,6 +762,8 @@ async function loadSettings() {
   set('v_wake', (cfg.voice_input.wake_words || []).join(', '));
   set('v_silence', cfg.voice_input.command_silence);
   set('v_follow', cfg.voice_input.followup_seconds);
+  set('v_quiet', cfg.voice_input.silence_seconds != null ? cfg.voice_input.silence_seconds : 1.0);
+  set('v_maxlisten', cfg.voice_input.max_listen_seconds != null ? cfg.voice_input.max_listen_seconds : 12);
   set('v_city', cfg.weather.city);
   set('v_lat', cfg.weather.latitude);
   set('v_lon', cfg.weather.longitude);
@@ -737,6 +799,8 @@ async function saveSettings() {
   updated.voice_input.wake_words = val('v_wake').split(',')
       .map(w => w.trim().toLowerCase()).filter(w => w.length > 0);
   updated.voice_input.command_silence = num('v_silence', 2.5);
+  updated.voice_input.silence_seconds = num('v_quiet', 1.0);
+  updated.voice_input.max_listen_seconds = num('v_maxlisten', 12);
   updated.voice_input.followup_seconds = num('v_follow', 5);
   updated.weather.city = val('v_city');
   updated.weather.latitude = num('v_lat', 55.7558);
@@ -1022,6 +1086,75 @@ async function pollHw() {
 
 pollHw();
 setInterval(pollHw, 2000);
+
+let logsTimer = null;
+
+async function loadLogs() {
+  const data = await api('logs');
+  if (!data) return;
+  const box = document.getElementById('logs_box');
+  box.textContent = (data.lines && data.lines.length) ? data.lines.join('\\n') : 'журнал пуст';
+  box.scrollTop = box.scrollHeight;
+  const time = new Date().toLocaleTimeString('ru-RU');
+  document.getElementById('logs_state').textContent = (data.source || '—') + ' · ' + time;
+}
+
+function toggleLogsAuto() {
+  const btn = document.getElementById('logs_auto');
+  if (logsTimer) {
+    clearInterval(logsTimer);
+    logsTimer = null;
+    btn.textContent = 'Автообновление: выкл';
+  } else {
+    loadLogs();
+    logsTimer = setInterval(loadLogs, 3000);
+    btn.textContent = 'Автообновление: вкл';
+  }
+}
+
+async function downloadConfig() {
+  const res = await fetch('/api/config/backup', {headers: {'X-Token': token}});
+  if (!res.ok) { alert('Ошибка: ' + res.status); return; }
+  const blob = await res.blob();
+  const cd = res.headers.get('Content-Disposition') || '';
+  const m = cd.match(/filename="([^"]+)"/);
+  const name = m ? m[1] : 'chayok-config.json';
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  document.getElementById('cfg_restore_state').textContent = 'сохранено: ' + name;
+}
+
+document.getElementById('cfg_restore_file').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  const state = document.getElementById('cfg_restore_state');
+  if (!file) return;
+  let parsed;
+  try {
+    parsed = JSON.parse(await file.text());
+  } catch (err) {
+    state.textContent = 'это не JSON';
+    return;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    state.textContent = 'не похоже на config.json';
+    return;
+  }
+  if (!confirm('Заменить текущие настройки содержимым файла?')) return;
+  const saved = await api('config', parsed);
+  if (!saved) { state.textContent = 'не сохранилось'; return; }
+  cfg = saved;
+  await loadSettings();
+  state.textContent = 'восстановлено — перезапустите ЧайОК';
+});
+
+loadLogs();
 </script>
 </body>
 </html>
@@ -1076,6 +1209,22 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/llm_key":
             self._json(_llm_key_state())
+            return
+        if path == "/api/logs":
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            lines, source = _service_logs(query.get("lines", ["80"])[0])
+            self._json({"lines": lines, "source": source})
+            return
+        if path == "/api/config/backup":
+            body, name = _config_backup_body()
+            data = body.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
             return
         if path == "/api/device":
             self._json(_device_provider() if _device_provider else {})
