@@ -9,6 +9,7 @@ import glob
 import json
 import os
 import re
+import socket
 import subprocess
 import threading
 import time
@@ -1457,6 +1458,20 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, "not found", "text/plain")
 
 
+class _IPv6Server(ThreadingHTTPServer):
+    """HTTP-сервер на :: с приёмом IPv4-подключений (dual-stack)."""
+
+    address_family = socket.AF_INET6
+    daemon_threads = True
+
+    def server_bind(self):
+        try:
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        except Exception:
+            pass
+        super().server_bind()
+
+
 def start(status_provider=None, restart_callback=None, device_provider=None,
           accent_callback=None, calibrate_callback=None, reset_callback=None):
     """Поднимает панель в фоновом потоке (если включена в конфиге)."""
@@ -1476,11 +1491,18 @@ def start(status_provider=None, restart_callback=None, device_provider=None,
     host = config.get("web", "host", default="0.0.0.0")
     port = int(config.get("web", "port", default=8000))
 
-    try:
-        server = ThreadingHTTPServer((host, port), Handler)
-    except Exception as e:
-        print(f"веб-панель не поднялась на {host}:{port}: {e}")
-        return None
+    server = None
+    if host in ("0.0.0.0", "", "::"):
+        try:
+            server = _IPv6Server(("::", port), Handler)
+        except Exception as e:
+            print(f"веб-панель IPv6 недоступна ({e}), пробую IPv4")
+    if server is None:
+        try:
+            server = ThreadingHTTPServer((host, port), Handler)
+        except Exception as e:
+            print(f"веб-панель не поднялась на {host}:{port}: {e}")
+            return None
 
     threading.Thread(target=server.serve_forever, daemon=True).start()
     print("Веб-панель запущена")
