@@ -34,7 +34,10 @@ SOUNDS_DIR = os.path.join(BASE_DIR, "sounds")
 PIPER_PATH = "/home/pi/piper/piper"
 PIPER_MODEL = "/home/pi/piper/ru_RU-ruslan-medium.onnx"
 
-os.makedirs(SOUNDS_DIR, exist_ok=True)
+try:
+    os.makedirs(SOUNDS_DIR, exist_ok=True)
+except OSError:
+    pass
 os.environ.setdefault("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid())
 
 DEFAULT_SOUND = "melody1.mp3"
