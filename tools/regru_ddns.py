@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Обновляет A-запись chayok.just-sources.com на текущий внешний IP роутера (REG.API 2).
+"""Следит за A-записью chayok.just-sources.com и предупреждает о смене внешнего IP.
 
-Сначала сверяет DNS через DoH (dns.google / cloudflare-dns.com) без обращения к REG.API.
-REG.API вызывается только если запись отличается или DNS не проверился.
-При лимите REG.API (IP_EXCEEDED_ALLOWED_CONNECTION_RATE) скрипт делает паузу на час
-и не дёргает API каждую минуту.
+DNS-зоной just-sources.com управляет хостинг reg.ru (ns1.hosting.reg.ru), а не
+REG.API регистратора (zone/* возвращает DOMAIN_IS_NOT_USE_REGRU_NSS), поэтому
+скрипт не пытается менять запись сам: сверяет IP с DNS через DoH и при
+расхождении шлёт письмо через notifier (notify.json) — один раз на каждый новый IP.
 """
 import fcntl
 import json
@@ -13,15 +13,12 @@ import re
 import socket
 import sys
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 
 DOMAIN = "just-sources.com"
 SUBDOMAIN = "chayok"
 HOST = SUBDOMAIN + "." + DOMAIN
-API = "https://api.reg.ru/api/regru2"
-SECRETS = "/home/pi/ChayOK/secrets/regru.txt"
 STATE = "/home/pi/ChayOK/secrets/regru_ddns_state.json"
 LOCK = "/tmp/regru_ddns.lock"
 UPNP_CTRL = "http://192.168.1.1:1900/ctl/IPConn"
@@ -30,28 +27,12 @@ DOH_URLS = (
     "https://dns.google/resolve?name=%s&type=A",
     "https://cloudflare-dns.com/dns-query?name=%s&type=A",
 )
-RATE_LIMIT_COOLDOWN = 3600
 
 IPV4_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
 
 
 def log(msg):
     print("%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg), flush=True)
-
-
-def load_creds():
-    creds = {}
-    with open(SECRETS, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if "=" in line:
-                k, v = line.split("=", 1)
-                creds[k.strip()] = v.strip()
-    if not creds.get("username") or not creds.get("password"):
-        raise RuntimeError("в %s нужны строки username=... и password=..." % SECRETS)
-    return creds["username"], creds["password"]
 
 
 def load_state():
@@ -109,8 +90,8 @@ def get_public_ip():
             ip = fn()
             if valid_ip(ip):
                 return ip
-        except Exception as e:
-            log("не удалось получить IP через %s: %s" % (fn.__name__, e))
+        except Exception:
+            continue
     return None
 
 
@@ -143,73 +124,22 @@ def resolve_a_doh(host=None):
         return None
 
 
-def api_call(user, pwd, category, method, payload):
-    form = {
-        "username": user,
-        "password": pwd,
-        "output_format": "json",
-        "input_format": "json",
-        "input_data": json.dumps(payload, ensure_ascii=False),
-    }
-    req = urllib.request.Request("%s/%s/%s" % (API, category, method),
-                                 data=urllib.parse.urlencode(form).encode(),
-                                 method="POST",
-                                 headers={"Content-Type": "application/x-www-form-urlencoded"})
+def send_alert(ip, dns_ips):
     try:
-        body = urllib.request.urlopen(req, timeout=30).read().decode("utf-8")
-    except urllib.error.HTTPError as e:
-        raise RuntimeError("HTTP %s: %s" % (e.code, e.read().decode("utf-8", "replace")[:500]))
-    res = json.loads(body)
-    if res.get("result") != "success":
-        raise RuntimeError("%s/%s: %s" % (category, method, json.dumps(res, ensure_ascii=False)[:500]))
-    return res.get("answer", {})
-
-
-def norm_sub(name):
-    name = (name or "").strip().lower().rstrip(".")
-    if name == DOMAIN:
-        return "@"
-    if name.endswith("." + DOMAIN):
-        return name[: -(len(DOMAIN) + 1)]
-    return name
-
-
-def current_a_records(user, pwd):
-    ans = api_call(user, pwd, "zone", "get_resource_records",
-                   {"domains": [{"dname": DOMAIN}]})
-    ips = []
-    for d in ans.get("domains", []):
-        for rr in d.get("rrs", []):
-            if str(rr.get("type", "")).upper() != "A":
-                continue
-            sub = rr.get("subname", rr.get("subdomain", rr.get("name", "")))
-            if norm_sub(sub) == SUBDOMAIN:
-                ips.append(str(rr.get("content", "")).strip())
-    return sorted(set(ips))
-
-
-def update_via_api(user, pwd, ip):
-    dns_ips = current_a_records(user, pwd)
-    if dns_ips == [ip]:
-        return True, dns_ips
-    log("обновляю: DNS=%s -> IP=%s" % (dns_ips or "нет A", ip))
-    if ip not in dns_ips:
-        api_call(user, pwd, "zone", "add_alias",
-                 {"domains": [{"dname": DOMAIN}], "subdomain": SUBDOMAIN, "ipaddr": ip})
-    for old in dns_ips:
-        if old != ip:
-            api_call(user, pwd, "zone", "remove_record",
-                     {"domains": [{"dname": DOMAIN}], "subdomain": SUBDOMAIN,
-                      "record_type": "A", "content": old})
-    now_ips = current_a_records(user, pwd)
-    log("итог: DNS=%s" % (now_ips or "нет A"))
-    return now_ips == [ip], now_ips
-
-
-def is_rate_limit(message):
-    text = str(message)
-    return ("IP_EXCEEDED_ALLOWED_CONNECTION_RATE" in text
-            or "ACCESS_DENIED_FROM_IP" in text)
+        sys.path.insert(0, "/home/pi/ChayOK")
+        import notifier
+        dns_text = ", ".join(dns_ips) if dns_ips else "нет A-записи"
+        notifier.notify(
+            "ЧайОК: сменился внешний IP (нужно обновить DNS)",
+            "Внешний IP Pi: %s\nDNS %s сейчас: %s\n\n"
+            "Обновите A-запись поддомена chayok в панели управления DNS "
+            "(reg.ru / ISPmanager). Панель: http://%s:8000/"
+            % (ip, HOST, dns_text, ip),
+            key="ddns_ip_change_%s" % ip,
+        )
+        notifier.flush(8)
+    except Exception as exc:
+        log("не удалось отправить уведомление: %s" % exc)
 
 
 def main():
@@ -224,40 +154,33 @@ def main():
         if not ip:
             log("ERROR: не удалось определить внешний IP")
             return 1
-
         dns_ips = resolve_a_doh()
-        if dns_ips == [ip]:
-            state.update({"ip": ip, "checked": now})
-            save_state(state)
-            return 0
-
-        cooldown_until = float(state.get("cooldown_until") or 0)
-        if now < cooldown_until:
-            return 0
-
-        user, pwd = load_creds()
-        if dns_ips is not None:
-            log("DNS=%s, IP=%s — проверяю REG.API" % (dns_ips or "нет A", ip))
-        try:
-            ok, now_ips = update_via_api(user, pwd, ip)
-        except RuntimeError as exc:
-            if is_rate_limit(exc):
-                until = now + RATE_LIMIT_COOLDOWN
-                state.update({"ip": ip, "checked": now, "cooldown_until": until,
-                              "error": "rate_limit"})
+        if dns_ips is None:
+            day = time.strftime("%Y-%m-%d")
+            if state.get("doh_error_day") != day:
+                log("ERROR: не удалось проверить DNS через DoH")
+                state["doh_error_day"] = day
                 save_state(state)
-                log("лимит REG.API — пауза до %s" %
-                    time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(until)))
-                return 0
-            raise
-        if ok:
-            state.update({"ip": ip, "checked": now, "cooldown_until": 0,
-                          "error": ""})
+            return 0
+
+        if dns_ips == [ip]:
+            if state.get("pending"):
+                log("DNS снова совпадает с IP: %s" % ip)
+            state.update({"ip": ip, "checked": now, "pending": None,
+                          "doh_error_day": ""})
             save_state(state)
             return 0
-        state.update({"ip": ip, "checked": now, "error": "mismatch"})
+
+        pending = state.get("pending") or {}
+        if pending.get("ip") == ip and pending.get("dns") == dns_ips:
+            return 0
+        log("IP=%s, DNS=%s — запись устарела, шлю уведомление" %
+            (ip, ",".join(dns_ips) if dns_ips else "нет A"))
+        send_alert(ip, dns_ips)
+        state.update({"ip": ip, "checked": now, "doh_error_day": "",
+                      "pending": {"ip": ip, "dns": dns_ips, "at": now}})
         save_state(state)
-        return 1
+        return 0
 
 
 if __name__ == "__main__":
