@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Обновляет A-запись chayok.just-sources.com на текущий внешний IP роутера (REG.API 2)."""
+"""Обновляет A-запись chayok.just-sources.com на текущий внешний IP роутера (REG.API 2).
+
+Сначала сверяет DNS через DoH (dns.google / cloudflare-dns.com) без обращения к REG.API.
+REG.API вызывается только если запись отличается или DNS не проверился.
+При лимите REG.API (IP_EXCEEDED_ALLOWED_CONNECTION_RATE) скрипт делает паузу на час
+и не дёргает API каждую минуту.
+"""
 import fcntl
 import json
 import os
@@ -13,11 +19,18 @@ import urllib.request
 
 DOMAIN = "just-sources.com"
 SUBDOMAIN = "chayok"
+HOST = SUBDOMAIN + "." + DOMAIN
 API = "https://api.reg.ru/api/regru2"
 SECRETS = "/home/pi/ChayOK/secrets/regru.txt"
+STATE = "/home/pi/ChayOK/secrets/regru_ddns_state.json"
 LOCK = "/tmp/regru_ddns.lock"
 UPNP_CTRL = "http://192.168.1.1:1900/ctl/IPConn"
 UPNP_SVC = "urn:schemas-upnp-org:service:WANIPConnection:1"
+DOH_URLS = (
+    "https://dns.google/resolve?name=%s&type=A",
+    "https://cloudflare-dns.com/dns-query?name=%s&type=A",
+)
+RATE_LIMIT_COOLDOWN = 3600
 
 IPV4_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
 
@@ -39,6 +52,25 @@ def load_creds():
     if not creds.get("username") or not creds.get("password"):
         raise RuntimeError("в %s нужны строки username=... и password=..." % SECRETS)
     return creds["username"], creds["password"]
+
+
+def load_state():
+    try:
+        with open(STATE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(data):
+    try:
+        tmp = STATE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, STATE)
+    except OSError:
+        pass
 
 
 def valid_ip(ip):
@@ -80,6 +112,35 @@ def get_public_ip():
         except Exception as e:
             log("не удалось получить IP через %s: %s" % (fn.__name__, e))
     return None
+
+
+def resolve_a_doh(host=None):
+    """A-записи через DoH (или системный резолвер). None — не удалось проверить."""
+    host = host or HOST
+    for template in DOH_URLS:
+        try:
+            url = template % urllib.parse.quote(host)
+            req = urllib.request.Request(url, headers={
+                "Accept": "application/dns-json",
+                "User-Agent": "ChayOK-DDNS/1.0",
+            })
+            raw = urllib.request.urlopen(req, timeout=8).read().decode("utf-8", "replace")
+            data = json.loads(raw)
+            ips = []
+            for answer in data.get("Answer", []) or []:
+                if answer.get("type") == 1:
+                    value = str(answer.get("data", "")).strip()
+                    if valid_ip(value):
+                        ips.append(value)
+            if ips:
+                return sorted(set(ips))
+        except Exception:
+            continue
+    try:
+        infos = socket.getaddrinfo(host, None, socket.AF_INET)
+        return sorted({info[4][0] for info in infos if valid_ip(info[4][0])})
+    except OSError:
+        return None
 
 
 def api_call(user, pwd, category, method, payload):
@@ -127,32 +188,76 @@ def current_a_records(user, pwd):
     return sorted(set(ips))
 
 
+def update_via_api(user, pwd, ip):
+    dns_ips = current_a_records(user, pwd)
+    if dns_ips == [ip]:
+        return True, dns_ips
+    log("обновляю: DNS=%s -> IP=%s" % (dns_ips or "нет A", ip))
+    if ip not in dns_ips:
+        api_call(user, pwd, "zone", "add_alias",
+                 {"domains": [{"dname": DOMAIN}], "subdomain": SUBDOMAIN, "ipaddr": ip})
+    for old in dns_ips:
+        if old != ip:
+            api_call(user, pwd, "zone", "remove_record",
+                     {"domains": [{"dname": DOMAIN}], "subdomain": SUBDOMAIN,
+                      "record_type": "A", "content": old})
+    now_ips = current_a_records(user, pwd)
+    log("итог: DNS=%s" % (now_ips or "нет A"))
+    return now_ips == [ip], now_ips
+
+
+def is_rate_limit(message):
+    text = str(message)
+    return ("IP_EXCEEDED_ALLOWED_CONNECTION_RATE" in text
+            or "ACCESS_DENIED_FROM_IP" in text)
+
+
 def main():
     with open(LOCK, "w") as lf:
         try:
             fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return 0
-        user, pwd = load_creds()
+        now = time.time()
+        state = load_state()
         ip = get_public_ip()
         if not ip:
             log("ERROR: не удалось определить внешний IP")
             return 1
-        dns_ips = current_a_records(user, pwd)
+
+        dns_ips = resolve_a_doh()
         if dns_ips == [ip]:
+            state.update({"ip": ip, "checked": now})
+            save_state(state)
             return 0
-        log("обновляю: DNS=%s -> IP=%s" % (dns_ips or "нет A", ip))
-        if ip not in dns_ips:
-            api_call(user, pwd, "zone", "add_alias",
-                     {"domains": [{"dname": DOMAIN}], "subdomain": SUBDOMAIN, "ipaddr": ip})
-        for old in dns_ips:
-            if old != ip:
-                api_call(user, pwd, "zone", "remove_record",
-                         {"domains": [{"dname": DOMAIN}], "subdomain": SUBDOMAIN,
-                          "record_type": "A", "content": old})
-        now = current_a_records(user, pwd)
-        log("итог: DNS=%s" % (now or "нет A"))
-        return 0 if now == [ip] else 1
+
+        cooldown_until = float(state.get("cooldown_until") or 0)
+        if now < cooldown_until:
+            return 0
+
+        user, pwd = load_creds()
+        if dns_ips is not None:
+            log("DNS=%s, IP=%s — проверяю REG.API" % (dns_ips or "нет A", ip))
+        try:
+            ok, now_ips = update_via_api(user, pwd, ip)
+        except RuntimeError as exc:
+            if is_rate_limit(exc):
+                until = now + RATE_LIMIT_COOLDOWN
+                state.update({"ip": ip, "checked": now, "cooldown_until": until,
+                              "error": "rate_limit"})
+                save_state(state)
+                log("лимит REG.API — пауза до %s" %
+                    time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(until)))
+                return 0
+            raise
+        if ok:
+            state.update({"ip": ip, "checked": now, "cooldown_until": 0,
+                          "error": ""})
+            save_state(state)
+            return 0
+        state.update({"ip": ip, "checked": now, "error": "mismatch"})
+        save_state(state)
+        return 1
 
 
 if __name__ == "__main__":
