@@ -24,6 +24,9 @@ notify.json
 config.json
 alarm.json
 volume.json
+radio_favorites.json
+run_state.json
+logs/
 
 # локальные данные и резервные копии
 secrets/

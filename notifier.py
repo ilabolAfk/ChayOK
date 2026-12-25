@@ -78,12 +78,18 @@ def _worker():
         try:
             cfg = load_config()
             if not cfg.get("enabled") or not cfg.get("password"):
-                print("[notify] отправка выключена или нет пароля")
-                continue
-            _send_blocking(subject, body, cfg)
-            print(f"[notify] отправлено: {subject}")
+                print("[notify] почта выключена или нет пароля")
+            else:
+                _send_blocking(subject, body, cfg)
+                print(f"[notify] отправлено: {subject}")
         except Exception as e:
             print(f"[notify] ошибка отправки: {e}")
+        try:
+            import telegram_bot
+            if telegram_bot.notify_text(subject, body):
+                print(f"[notify] telegram: {subject}")
+        except Exception as e:
+            print(f"[notify] telegram: {e}")
         finally:
             _queue.task_done()
 

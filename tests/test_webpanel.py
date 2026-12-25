@@ -58,6 +58,35 @@ class PanelHelpersTest(unittest.TestCase):
         self.assertGreater(voice["silence_seconds"], 0)
         self.assertGreater(voice["max_listen_seconds"], voice["silence_seconds"])
 
+    def test_manifest_pwa(self):
+        manifest = webpanel._manifest()
+        self.assertEqual(manifest["short_name"], "ЧайОК")
+        self.assertEqual(manifest["display"], "standalone")
+        self.assertEqual(manifest["start_url"], "/")
+        sizes = {icon["sizes"] for icon in manifest["icons"]}
+        self.assertEqual(sizes, {"192x192", "512x512"})
+        with_token = webpanel._manifest("abc+-")
+        self.assertEqual(with_token["start_url"], "/?token=abc%2B-")
+
+    def test_page_has_pwa_and_radio_ui(self):
+        page = webpanel.PAGE
+        self.assertIn('rel="manifest"', page)
+        self.assertIn("/manifest.webmanifest", page)
+        self.assertIn("apple-touch-icon", page)
+        self.assertIn('id="radio_search"', page)
+        self.assertIn('id="radio_favorites"', page)
+        self.assertIn("chayok_token", page)
+        self.assertIn('src="/logo.png?', page)
+        self.assertIn('id="login"', page)
+        self.assertIn("submitLogin", page)
+        self.assertIn("id=\"manifest_link\"", page)
+        self.assertIn('id="alarms_list"', page)
+        self.assertIn("addAlarm", page)
+        self.assertIn('id="sc_m_say"', page)
+        self.assertIn('id="sc_n_say"', page)
+        self.assertIn('id="tg_token"', page)
+        self.assertIn("loadTelegram", page)
+
 
 if __name__ == "__main__":
     unittest.main()

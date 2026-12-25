@@ -4,7 +4,9 @@ After=graphical-session.target network-online.target sound.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+TimeoutStartSec=90
+WatchdogSec=30
 User=pi
 Group=pi
 WorkingDirectory=/home/pi/ChayOK

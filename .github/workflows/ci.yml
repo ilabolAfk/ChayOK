@@ -19,12 +19,13 @@ jobs:
       - name: Установка тестовых зависимостей
         run: |
           python -m pip install --upgrade pip
-          pip install pyserial==3.5 requests==2.34.2
+          pip install pyserial==3.5 requests==2.34.2 qrcode==8.3.1
       - name: Проверка синтаксиса
         run: |
           python -m compileall -q main.py webpanel.py config.py esp_panel.py \
-            quick.py calc.py radio.py timer.py alarm.py volume.py notifier.py \
-            watchdog.py addition.py audio_guard.py llm_providers.py \
-            reminders.py speech_split.py speech_cache.py wallpapers.py
+            quick.py calc.py radio.py radio_catalog.py health.py timer.py alarm.py \
+            volume.py notifier.py watchdog.py addition.py audio_guard.py \
+            llm_providers.py reminders.py speech_split.py speech_cache.py wallpapers.py \
+            scenarios.py telegram_bot.py qr_utils.py
       - name: Тесты
         run: python -m unittest discover -s tests -v

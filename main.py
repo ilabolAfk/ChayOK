@@ -46,7 +46,10 @@ import calc
 import quick
 import audio_guard
 import notifier
+import health
 import radio as radio_mod
+import radio_catalog
+import scenarios
 import timer as timer_mod
 import reminders
 import volume
@@ -58,6 +61,8 @@ import speech_cache
 import speech_split
 import wallpapers as wallpapers_mod
 import llm_providers
+import telegram_bot
+import qr_utils
 
 # ========================================
 # НАСТРОЙКИ (читаются из config.json)
@@ -106,6 +111,12 @@ def get_web_address():
         port = int(config.get("web", "port", default=8000))
         _web_address_cache = f"{host}:{port}"
     return _web_address_cache
+
+
+def get_panel_url():
+    """Полная ссылка на панель с токеном — для QR-кода."""
+    password = str(config.get("web", "password", default="") or "")
+    return qr_utils.panel_url(get_web_address(), password)
 
 VOSK_MODEL_PATH = os.path.join(PROJECT_DIR, "vosk-model")
 PIPER_PATH = config.get("voice", "piper", default=os.path.join(BASE_DIR, "piper/piper"))
@@ -352,6 +363,34 @@ def draw_rounded_rect(surface, color, rect, radius=6, border_width=0, border_col
         pygame.draw.circle(surface, color, (cx, cy), radius)
     if border_width > 0 and border_color:
         pygame.draw.rect(surface, border_color, (x, y, w, h), border_width, border_radius=radius)
+
+
+_qr_cache = {}
+
+
+def _qr_surface(text, size):
+    """QR-картинка (pygame.Surface) на светлом фоне для сканирования камерой."""
+    key = (text, int(size))
+    if key in _qr_cache:
+        return _qr_cache[key]
+    matrix = qr_utils.qr_matrix(text)
+    if not matrix:
+        return None
+    rows = len(matrix)
+    cols = max((len(row) for row in matrix), default=0)
+    if not rows or not cols:
+        return None
+    box = max(1, int(size) // max(rows, cols))
+    side = box * max(rows, cols)
+    surface = pygame.Surface((side, side), pygame.SRCALPHA)
+    surface.fill((244, 249, 247))
+    dark = (8, 16, 20)
+    for y, row in enumerate(matrix):
+        for x, cell in enumerate(row):
+            if cell:
+                surface.fill(dark, pygame.Rect(x * box, y * box, box, box))
+    _qr_cache[key] = surface
+    return surface
 
 
 def draw_gear(surface, center, radius, color):
@@ -1890,6 +1929,54 @@ def handle_volume_command(command):
     return None
 
 
+RADIO_VERBS = ("включи", "включить", "включай", "поставь", "поставить",
+               "вруби", "врубить", "запусти")
+_RADIO_SKIP_WORDS = set(RADIO_VERBS) | {
+    "радио", "радиостанцию", "радиостанция", "станцию", "станция",
+    "станций", "пожалуйста", "мне", "на", "из",
+}
+
+
+def _radio_query(command):
+    """Текст запроса без глагола и слова «радио»: «включи радио джаз» → «джаз»."""
+    words = _norm_ru(command).split()
+    return " ".join(w for w in words if w not in _RADIO_SKIP_WORDS)
+
+
+def _radio_has_verb(command):
+    words = re.findall(r"[а-яa-z0-9]+", command.lower())
+    return bool(words) and words[0] in RADIO_VERBS
+
+
+def _favorites_response(command):
+    player = radio_mod.player
+    favs = player.favorites()
+    if "добав" in command or "сохран" in command or "запомн" in command:
+        if not player.active():
+            return "Сейчас ничего не играет — нечего добавить"
+        name = player.add_favorite()
+        return f"Добавил в избранное: {name}" if name else "Не получилось добавить"
+    if any(word in command for word in ("убер", "удал")):
+        target = None
+        index = find_station_index(command, favs)
+        if index is not None:
+            target = favs[index]
+        name = player.remove_favorite(target)
+        if name:
+            return f"Убрал из избранного: {name}"
+        return "Этой станции нет в избранном"
+    wants_list = any(word in command for word in ("список", "покаж", "что в", "какие"))
+    if _radio_has_verb(command) and not wants_list:
+        if not favs:
+            return "В избранном пусто"
+        index = None if any(w in command for w in ("следующ", "дальше")) else 0
+        name = player.play_favorite(index)
+        return f"Включаю из избранного: {name}" if name else "Не удалось включить"
+    if not favs:
+        return "В избранном пусто"
+    return "В избранном: " + ", ".join(s["name"] for s in favs[:8])
+
+
 def handle_radio_command(command):
     player = radio_mod.player
 
@@ -1898,22 +1985,63 @@ def handle_radio_command(command):
             return player.stop()
         return None
 
-    if "радио" not in command and "станц" not in command:
+    if "избранн" in command or "любим" in command:
+        return _favorites_response(command)
+
+    has_radio_word = "радио" in command or "станц" in command
+    has_verb = _radio_has_verb(command)
+    if not has_radio_word and not has_verb:
         return None
 
-    if "следующ" in command or "переключ" in command:
-        name = player.next_station()
-        return f"Станция: {name}" if name else "Не удалось переключить"
+    if has_radio_word:
+        if "следующ" in command or "переключ" in command:
+            name = player.next_station()
+            return f"Станция: {name}" if name else "Не удалось переключить"
+        if "предыдущ" in command or "назад" in command:
+            name = player.prev_station()
+            return f"Станция: {name}" if name else "Не удалось переключить"
 
-    index = find_station_index(command, player.stations)
+        index = find_station_index(command, player.stations)
+        if index is not None:
+            name = player.start(index)
+            return f"Включаю {name}" if name else "Не удалось включить радио"
+
+        query = _radio_query(command)
+        if query:
+            favs = player.favorites()
+            fav_index = find_station_index(query, favs)
+            if fav_index is not None:
+                name = player.play_playlist(favs, fav_index)
+                return f"Включаю {name}" if name else "Не удалось включить радио"
+            results = radio_catalog.search(query, limit=8)
+            if results:
+                name = player.play_playlist(results, 0)
+                return f"Включаю {name}" if name else "Не удалось включить радио"
+            return f"Не нашёл станцию «{query}»"
+
+        if player.active():
+            return f"Уже играет {player.station_name()}"
+        name = player.start()
+        return f"Включаю {name}" if name else "Не удалось включить радио"
+
+    # «включи джаз», «поставь новости» — без слова «радио»
+    if not has_verb:
+        return None
+    remainder = _radio_query(command)
+    if not remainder:
+        return None
+    index = find_station_index(remainder, player.stations)
     if index is not None:
         name = player.start(index)
         return f"Включаю {name}" if name else "Не удалось включить радио"
-
-    if player.active():
-        return f"Уже играет {player.station_name()}"
-    name = player.start()
-    return f"Включаю {name}" if name else "Не удалось включить радио"
+    tags, _label = radio_catalog.find_genre(remainder)
+    if not tags:
+        return None
+    results = radio_catalog.search(remainder, limit=8)
+    if results:
+        name = player.play_playlist(results, 0)
+        return f"Включаю {name}" if name else "Не удалось включить радио"
+    return f"Каталог радио не нашёл станции «{remainder}»"
 
 
 def _plural(value, one, few, many):
@@ -2049,11 +2177,81 @@ def handle_timer_command(command):
     return f"Таймер на {value} {word}"
 
 
+def _scenario_weather_text():
+    weather = get_weather_now()
+    if "Ошибка" in weather:
+        return ""
+    return f"Сейчас {weather['Температура']}, {weather['Погода']}."
+
+
+def handle_scenario_command(command):
+    """Сценарии «Доброе утро» / «Спокойной ночи» из config.scenarios."""
+    name = scenarios.detect(command)
+    if not name:
+        return None
+    settings = scenarios.get(name)
+    if not settings.get("enabled", True):
+        return None
+    parts = []
+    say = str(settings.get("say") or "").strip()
+    if say:
+        parts.append(say)
+
+    if name == "morning":
+        if settings.get("weather"):
+            weather_text = _scenario_weather_text()
+            if weather_text:
+                parts.append(weather_text)
+        if settings.get("alarms"):
+            text = alarm.describe_alarms()
+            if text and text != "Будильники не установлены":
+                parts.append(text if text.endswith(".") else text + ".")
+        if settings.get("reminders"):
+            text = reminders.describe()
+            if text and "нет" not in text.lower():
+                parts.append(text)
+        if settings.get("radio"):
+            station_name = str(settings.get("radio_station") or "").strip()
+            index = (find_station_index(station_name, radio_mod.player.stations)
+                     if station_name else None)
+            played = (radio_mod.player.start(index) if index is not None
+                      else radio_mod.player.start())
+            if played:
+                parts.append(f"Включаю {played}.")
+        try:
+            brightness = int(settings.get("brightness") or 0)
+        except (TypeError, ValueError):
+            brightness = 0
+        if 5 <= brightness <= 100:
+            value = max(1, int(_max_brightness() * brightness / 100))
+            set_backlight(value)
+            if ui is not None:
+                ui._brightness_saved = value
+                ui._screen_on = True
+                ui.sleep_pending = False
+    else:
+        if settings.get("stop_radio") and radio_mod.player.active():
+            radio_mod.player.stop()
+            parts.append("Радио выключено.")
+        if settings.get("stop_timers"):
+            had_timers = timer_mod.is_running() or timer_mod.is_ringing()
+            timer_mod.stop(silent=True)
+            if had_timers:
+                parts.append("Таймеры выключены.")
+        if settings.get("screen_off") and ui is not None:
+            ui.schedule_sleep(6.0)
+            parts.append("Экран погаснет.")
+
+    return " ".join(parts) if parts else "Готово."
+
+
 def process_command(command):
     command = command.lower().strip()
 
     if command in ("стоп", "хватит", "замолчи", "тихо", "перестань"):
         stop_speech()
+        if ui is not None and getattr(ui, "alarm_active", False):
+            return alarm.stop_alarm(), None
         if timer_mod.is_ringing():
             return timer_mod.stop(), None
         if radio_mod.player.active():
@@ -2097,6 +2295,10 @@ def process_command(command):
     radio_response = handle_radio_command(command)
     if radio_response:
         return radio_response, None
+
+    scenario_response = handle_scenario_command(command)
+    if scenario_response:
+        return scenario_response, None
 
     if "погода" in command and "прогноз" not in command:
         w = get_weather_now()
@@ -2653,6 +2855,8 @@ class ChayOKUI:
         self.voice = None
         self.last_activity = time.time()
         self.idle = False
+        self.sleep_pending = False
+        self.sleep_at = 0.0
         self._bg_cache = {}
         self._screen_on = True
         self._brightness_saved = _max_brightness()
@@ -2667,6 +2871,21 @@ class ChayOKUI:
     def touch(self):
         self.last_activity = time.time()
         self.idle = False
+        self.sleep_pending = False
+
+    def schedule_sleep(self, delay=6.0):
+        """Погасить экран после сценария (когда договорит и стихнет)."""
+        self.sleep_pending = True
+        self.sleep_at = time.time() + float(delay)
+
+    def sleep_screen(self):
+        self.sleep_pending = False
+        self._screen_on = False
+        self._brightness_saved = _max_brightness()
+        set_backlight(0)
+        self.last_activity = 0.0
+        self.idle = True
+        print("[scenario] экран погашен", file=sys.stderr)
 
     def _paint_bg(self, kind):
         """Кладёт затемнённый фон экрана. Готовый кадр кэшируется."""
@@ -2752,11 +2971,27 @@ class ChayOKUI:
         centered(f"{WEEKDAYS[now.weekday()]}, {now.day} {MONTHS[now.month - 1]}",
                  font_idle_date, COLORS["text"], 292)
         centered("скажи «ЧайОК»", font_idle_hint, COLORS["primary"], 444)
+        self._draw_panel_qr(24, 314, 140, label=True)
         self._draw_battery(458)
         if holiday_mode():
             seconds = pygame.time.get_ticks() / 1000.0
             draw_garland_lights(screen, seconds)
             draw_garland_ornaments(screen, seconds)
+
+    def _draw_panel_qr(self, x, y, box_size, label=False):
+        """QR на панель ЧайОК в светлой карточке (тёмные модули на светлом)."""
+        try:
+            url = get_panel_url()
+            card = pygame.Rect(x, y, box_size, box_size)
+            draw_rounded_rect(screen, (244, 249, 247), card, radius=10)
+            image = _qr_surface(url, box_size - 12)
+            if image:
+                screen.blit(image, image.get_rect(center=card.center))
+            if label:
+                text = font_tiny.render("панель", True, COLORS["text_dim"])
+                screen.blit(text, (x, y - 16))
+        except Exception as exc:
+            print(f"[qr] {exc}", file=sys.stderr)
 
     def _draw_battery(self, y=432, right=SCREEN_WIDTH - 30):
         """Иконка батареи + текст, выровнено вправо. Ничего не рисует без батареи."""
@@ -2986,6 +3221,7 @@ class ChayOKUI:
         draw_rounded_rect(screen, COLORS["button"], close, radius=8)
         cross = font_status.render("×", True, (255, 255, 255))
         screen.blit(cross, cross.get_rect(center=close.center))
+        self._draw_panel_qr(SCREEN_WIDTH - 40 - 98, 68, 98)
 
         screen.blit(font_small.render("АКЦЕНТНЫЙ ЦВЕТ", True, COLORS["text_dim"]), (40, 72))
         current_name = next((name for name, value, _ in ACCENT_PALETTE
@@ -3219,6 +3455,9 @@ class ChayOKUI:
                 or self.settings_open)
         if busy:
             self.last_activity = time.time()
+            if self.sleep_pending and (voice_busy or radio_mod.player.active()
+                                       or self.alarm_active or self.timer_active):
+                self.sleep_pending = False
         was_idle = self.idle
         self.idle = not busy and (time.time() - self.last_activity >= IDLE_AFTER)
         if self.idle != was_idle:
@@ -3488,6 +3727,11 @@ def watch_reload():
             except Exception:
                 pass
             print("перезапуск по флагу")
+            try:
+                radio_mod.player.stop()
+            except Exception:
+                pass
+            health.mark_clean()
             time.sleep(0.3)
             os.execv(sys.executable, [sys.executable] + sys.argv)
         time.sleep(1.5)
@@ -3502,6 +3746,7 @@ def install_crash_hook():
             esp_panel.flush(1.5)
         notifier.notify("ЧайОК: ошибка", text[-2500:], key="crash")
         notifier.flush(4)
+        health.mark_clean()
         sys.__excepthook__(exc_type, exc, tb)
 
     sys.excepthook = hook
@@ -3517,6 +3762,7 @@ def install_signal_handlers():
     def handler(signum, frame):
         esp_panel.report(esp_panel.NODE_APP, esp_panel.STATE_STOPPED)
         esp_panel.flush(1.0)
+        health.mark_clean()
         notifier.notify(
             "ЧайОК остановлен",
             f"Получен сигнал {signum}, приложение завершается.\n"
@@ -3551,6 +3797,18 @@ def main():
     if not os.path.exists(commands_path()):
         save_custom_commands(["включи свет", "выключи свет"])
 
+    previous_run = health.mark_running()
+    if previous_run and not previous_run.get("clean", False):
+        started_at = previous_run.get("started")
+        started_text = (time.strftime("%d.%m.%Y %H:%M:%S", time.localtime(started_at))
+                        if isinstance(started_at, (int, float)) else "неизвестно")
+        notifier.notify(
+            "ЧайОК: аварийный перезапуск",
+            f"Прошлый запуск (начат {started_text}) завершился нештатно — "
+            f"без сигнала штатного завершения (watchdog, OOM или kill).\n"
+            f"Сейчас: {time.strftime('%d.%m.%Y %H:%M:%S')}",
+            key="crash_restart",
+        )
     notifier.notify(
         "ЧайОК запущен",
         f"Устройство: {os.uname().nodename}\n"
@@ -3559,6 +3817,8 @@ def main():
         key="start",
     )
     watchdog.start()
+    health.start_monitor()
+    telegram_bot.start()
     threading.Thread(target=watch_reload, daemon=True).start()
     if webpanel.start(status_provider=panel_status, restart_callback=restart_app,
                       device_provider=panel_device, accent_callback=panel_set_accent,
@@ -3590,10 +3850,15 @@ def main():
     ui.update_status("Запускаю…", "Загружаю распознавание речи")
     threading.Thread(target=_load_voice, daemon=True).start()
     threading.Thread(target=warm_up_llm, daemon=True).start()
+    health.beat(force=True)
+    health.notify_ready()
+    health.watchdog_ping(force=True)
 
     running = True
     try:
         while running:
+            health.beat()
+            health.watchdog_ping()
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
                     running = False
@@ -3625,12 +3890,15 @@ def main():
                 speak_piper(message)
 
             if timer_mod.is_ringing():
+                radio_mod.player.mute()
                 ui.show_timer()
-            elif ui.timer_active:
-                ui.timer_active = False
-                ui.show_buttons = True
-                ui.status = "Ready"
-                ui.response = "Таймер выключен"
+            else:
+                radio_mod.player.unmute()
+                if ui.timer_active:
+                    ui.timer_active = False
+                    ui.show_buttons = True
+                    ui.status = "Ready"
+                    ui.response = "Таймер выключен"
 
             # окно продолжения открываем только после того, как договорили
             if pending_followup and not audio_guard.audio_playing.is_set():
@@ -3650,6 +3918,11 @@ def main():
                 elif engine and not ui.timer_active and engine.is_wake_detected():
                     ui.update_status("Listening...", "Говорите...")
 
+            voice_active = bool(ui.voice and getattr(ui.voice, "state", "waiting") != "waiting")
+            if (ui.sleep_pending and not audio_guard.audio_playing.is_set()
+                    and not voice_active and time.time() >= ui.sleep_at):
+                ui.sleep_screen()
+
             if not ui.alarm_active and not ui.timer_active:
                 ui.update_display()
             time.sleep(0.05)
@@ -3664,6 +3937,7 @@ def main():
             radio_mod.player.stop()
         except Exception:
             pass
+        health.mark_clean()
         notifier.notify(
             "ЧайОК остановлен",
             f"Приложение завершило работу.\nВремя: {time.strftime('%d.%m.%Y %H:%M:%S')}",
