@@ -111,6 +111,18 @@ config.json» (файл `chayok-config-YYYYMMDD-HHMMSS.json`) и «Восста�
 После сохранения настроек нажмите «Перезапустить ЧайОК» — приложение перезапустится
 на месте и подхватит конфиг.
 
+## Скриншоты 2.2.0
+
+- [Заставка с часами и гирляндой](docs/screenshots/2.2.0/idle.png)
+- [Главный экран](docs/screenshots/2.2.0/main.png)
+- [Погода](docs/screenshots/2.2.0/weather.png)
+- [Радио](docs/screenshots/2.2.0/radio.png)
+- [Настройки на экране](docs/screenshots/2.2.0/settings.png)
+- [Экран таймера](docs/screenshots/2.2.0/timer.png)
+- [Веб-панель: верх](docs/screenshots/2.2.0/webpanel-top.png)
+- [Веб-панель: настройки](docs/screenshots/2.2.0/webpanel-settings.png)
+- [Веб-панель: журнал и резервная копия](docs/screenshots/2.2.0/webpanel-bottom.png)
+
 ## Доступ по имени chayok.local (mDNS)
 
 Чтобы не вводить IP-адрес, включите mDNS на Pi:
